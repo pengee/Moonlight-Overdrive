@@ -4,3 +4,4 @@ __pycache__/
 /packages/
 /spappstore.json
 /thirdparty/
+/tools/mltunnel/*.exe

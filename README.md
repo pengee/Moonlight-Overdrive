@@ -1,11 +1,29 @@
-# Moon Probe
+# Moonlight Overdrive
 
-One button that answers a single question: **can the Volvo Sensus head unit's firewall carry a game stream
-from a PC?** Windows CE 7, ARM, Qt 5.1 (IHU 3.2). This is not a streamer - it is step **PoC-0** of
-[moonlight-ihu-feasibility.md](moonlight-ihu-feasibility.md), and the whole project hangs on its answers.
+The project: a Moonlight-class PC game stream on the Volvo Sensus IHU 3.2 (Windows CE 7, ARM, Qt 5.1).
+Feasibility, evidence and every source: [moonlight-ihu-feasibility.md](moonlight-ihu-feasibility.md).
+
+**Measured 2026-12-27 (PoC-0, on a real car):** the unit's IP path hands TCP through at 6–8 ms across
+routed subnets but **swallows every UDP datagram below Winsock** - `sendto()` succeeds, nothing arrives,
+and a clean WFP permit (`fwpm 0x00000000`) changes nothing: the radio's co-processor bridge carries TCP
+and not UDP. Moonlight's streams are UDP-only, so Moonlight *as-is* is ruled out - and this project went
+one layer down instead: **[the TCP carrier](tools/tunnel-design.md)** frames Moonlight's datagrams over
+one TCP connection (the relay beside Sunshine needs no changes to Sunshine; the client needs no changes
+to `moonlight-common-c` or ENet - on the unit the swap lives in our own socket-provider thunks).
+
+Two shipped pieces live here:
+
+* **Moon Probe** - the network test tile that produced the verdict, kept as this hardware's reusable
+  network pre-flight gauge (suite below; `MoonProb_v0.1.x.vbf`).
+* **The carrier** - design + PC relay + self-test today ([status](tools/tunnel-design.md)); the unit-side
+  socket shim and a bench client against real Sunshine are the next milestones.
 
 > [!CAUTION]
 > **Only use while parked.** Unofficial software can damage the head unit; you use this at your own risk.
+
+---
+
+## Moon Probe - the gate, measured
 
 ## Why these six tests
 
