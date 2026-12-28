@@ -28,9 +28,12 @@ def frame(stream: int, payload: bytes) -> bytes:
 class Tunnel:
     """One unit connection: multiplexes frames and the Sunshine legs it implies."""
 
-    def __init__(self, reader, writer, sunshine: str):
+    def __init__(self, reader, writer, sunshine: str, catch_ip: str = "127.0.0.1"):
         self.reader, self.writer = reader, writer
         self.sunshine = sunshine
+        # Sunshine sends RTP to its RTSP peer = whoever runs this relay: loopback when Sunshine is
+        # local, the LAN interface (0.0.0.0) when it lives on another machine.
+        self.catch_ip = catch_ip
         self.setups = 0                      # video first, then audio - like the SDP
         self.udp = {}                        # stream -> (endpoint, transport) catchers
         self.rtsp_to = None                  # (reader, writer) to 47989
@@ -87,9 +90,9 @@ class Tunnel:
     async def bind_media(self, stream, port):
         loop = asyncio.get_event_loop()
         transport, proto = await loop.create_datagram_endpoint(
-            lambda: _UDPToTunnel(self, stream), local_addr=("127.0.0.1", port))
+            lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, port))
         self.udp[stream] = (proto, transport)
-        print("[media] %s caught on 127.0.0.1:%d" % (MEDIA[stream], port))
+        print("[media] %s caught on %s:%d" % (MEDIA[stream], self.catch_ip, port))
         self.writer.write(frame(ST_STATUS, ('{"bound":"%s","port":%d}' % (MEDIA[stream], port)).encode()))
         await self.writer.drain()
 
@@ -100,7 +103,7 @@ class Tunnel:
             transport, proto = await loop.create_datagram_endpoint(
                 lambda: _ControlFace(self), local_addr=("127.0.0.1", 0))
             self.control_sock = (transport, proto)
-        self.control_sock[1].transport.sendto(payload, ("127.0.0.1", 47999))
+        self.control_sock[1].transport.sendto(payload, (self.sunshine, 47999))
 
     def control_back(self, payload):
         self.writer.write(frame(ST_CONTROL, payload))
@@ -132,8 +135,12 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tunnel-port", type=int, default=47990)
     ap.add_argument("--sunshine", default="127.0.0.1")
+    ap.add_argument("--catch-ip", default="127.0.0.1",
+                    help="interface the RTP catch sockets bind to: loopback when Sunshine runs "
+                         "beside the relay, 0.0.0.0 when it is on another machine")
     a = ap.parse_args()
-    server = await asyncio.start_server(lambda r, w: Tunnel(r, w, a.sunshine).run(), "0.0.0.0", a.tunnel_port)
+    server = await asyncio.start_server(
+        lambda r, w: Tunnel(r, w, a.sunshine, a.catch_ip).run(), "0.0.0.0", a.tunnel_port)
     print("[relay] tunnel listening on %d, Sunshine at %s (pairing 47984 goes direct, not through us)"
           % (a.tunnel_port, a.sunshine))
     async with server:
