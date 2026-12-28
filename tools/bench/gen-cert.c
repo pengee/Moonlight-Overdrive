@@ -143,8 +143,13 @@ int bench_gen_cert_pem(char **certPem, char **keyPem)
 
     n = mbedtls_x509write_crt_der(&crt, der, sizeof der, mbedtls_ctr_drbg_random, &drbg);
     if (n <= 0) goto done;
-    /* write_crt_der writes right-aligned: skip the unused head */
-    CHECK0(mbedtls_pem_write_buffer("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----\n",
+    /* write_crt_der writes right-aligned: skip the unused head.
+     * NB: mbedtls_pem_write_buffer appends the base64 DIRECTLY after the label string, so the
+     * label must carry its trailing \n. Without it the base64 shares the BEGIN line: OpenSSL and
+     * Sunshine still parse that (getservercert accepted our clientcert), but mbedTLS's own
+     * parser refuses the file (-0x2780) - which killed every place the bench reads its own
+     * identity back (serverchallengeresp pem_to_der + all mTLS legs). */
+    CHECK0(mbedtls_pem_write_buffer("-----BEGIN CERTIFICATE-----\n", "-----END CERTIFICATE-----\n",
                                  der + sizeof der - (size_t)n, (size_t)n,
                                  pem, sizeof pem, &pemLen));
     *certPem = strdup((const char *)pem);

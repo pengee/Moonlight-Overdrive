@@ -27,6 +27,13 @@
  *      streams are derived from the wire (relay STATUS frames + the destination ports of
  *      common-c's own pings: 47998/47999/48000).
  *   7. 30 s watch window, then LiStopConnection + "BENCH RESULT: ... video datagrams via stream 2".
+ *
+ * Modes/switches:  bench-player.exe [addr] [app] [--pair-only]
+ *   --pair-only stops right after PAIRING COMPLETE (no relay/tunnel needed) - used by
+ *   tools/bench/mock-pairing-test.sh against tools/bench/mock-sunshine.py.
+ *   MO_BENCH_PIN=<pin> forces a fixed PIN (offline mock test only; default = fresh PIN per run).
+ *   Pairing is strictly sequential on the main thread - getservercert blocks on the PIN UI and
+ *   the paired/NOT-paired verdict is taken only after the WHOLE handshake completes or fails.
  */
 #include <windows.h>
 #include <winsock2.h>
@@ -223,37 +230,50 @@ static int sha256(const unsigned char *data, size_t len, unsigned char out[32])
     return mbedtls_md(md, data, len, out) == 0 ? 0 : -1;
 }
 
-/* raw AES-ECB, no padding; len multiple of 16 (pairing protocol framing does this itself) */
+/* raw AES-ECB, no padding; len multiple of 16 (pairing protocol framing does this itself).
+ * THIS BUILD'S TRAP: mbedtls_cipher_update() in ECB mode accepts EXACTLY one 16-byte block
+ * (cipher.c: `if (ilen != block_size) return MBEDTLS_ERR_CIPHER_FULL_BLOCK_EXPECTED`) and the
+ * ECB finish() is a no-op - a single-shot call over a 48-byte challengeresponse always failed,
+ * which is what silently killed the clientchallenge leg after the servercert arrived. Feed it
+ * one block at a time, exactly like the vendored OpenSSL path does with EVP padding OFF. */
 static int aes_ecb(int encrypt, const unsigned char key[16],
                    const unsigned char *in, size_t len, unsigned char *out)
 {
     mbedtls_cipher_context_t ctx;
     const mbedtls_cipher_info_t *info = mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_AES_128_ECB);
-    size_t olen = 0, tlen = 0;
+    size_t off, olen = 0;
     int ret = -1;
+    if (len == 0 || (len % 16) != 0) return -1;
     mbedtls_cipher_init(&ctx);
     if (!info || mbedtls_cipher_setup(&ctx, info) != 0) goto out;
     if (mbedtls_cipher_setkey(&ctx, key, 128, encrypt ? MBEDTLS_ENCRYPT : MBEDTLS_DECRYPT) != 0) goto out;
-    if (mbedtls_cipher_update(&ctx, in, len, out, &olen) != 0) goto out;
-    if (mbedtls_cipher_finish(&ctx, out + olen, &tlen) != 0) goto out;
-    ret = (olen + tlen == len) ? 0 : -1;
+    for (off = 0; off < len; off += 16) {
+        if (mbedtls_cipher_update(&ctx, in + off, 16, out + off, &olen) != 0 || olen != 16) goto out;
+    }
+    if (mbedtls_cipher_finish(&ctx, out + len, &olen) != 0) goto out;   /* ECB: no padding, no rest */
+    ret = 0;
 out:
     mbedtls_cipher_free(&ctx);
     return ret;
 }
 
-/* the certificate's own signatureValue bytes (= PltGetCertSignature / sunshine crypto::signature) */
+/* the certificate's own signatureValue bytes (= PltGetCertSignature / sunshine crypto::signature)
+ * NOTE the "| MBEDTLS_ASN1_CONSTRUCTED": this vendored mbedtls is a fork that stores SEQUENCE as
+ * the bare tag number 0x10 (upstream bakes the constructed bit in as 0x30), while real DER uses
+ * 0x30. OR-ing in the constructed bit is the spelling that is correct under BOTH conventions -
+ * passing the raw constant silently failed the tag compare and killed serverchallengeresp. */
 static int cert_signature_bytes(const unsigned char *der, size_t derLen,
                                 const unsigned char **sigOut, size_t *sigLenOut)
 {
     const unsigned char *p = der, *end = der + derLen, *outerEnd;
     size_t len;
+    const int tagSeq = MBEDTLS_ASN1_SEQUENCE | MBEDTLS_ASN1_CONSTRUCTED;   /* DER 0x30 */
     /* Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue BIT STRING } */
-    if (mbedtls_asn1_get_tag(&p, end, &len, MBEDTLS_ASN1_SEQUENCE) != 0) return -1;
+    if (mbedtls_asn1_get_tag(&p, end, &len, tagSeq) != 0) return -1;
     outerEnd = p + len;
-    if (mbedtls_asn1_get_tag(&p, outerEnd, &len, MBEDTLS_ASN1_SEQUENCE) != 0) return -1;   /* tbs */
+    if (mbedtls_asn1_get_tag(&p, outerEnd, &len, tagSeq) != 0) return -1;   /* tbs */
     p += len;
-    if (mbedtls_asn1_get_tag(&p, outerEnd, &len, MBEDTLS_ASN1_SEQUENCE) == 0) {            /* sigAlg */
+    if (mbedtls_asn1_get_tag(&p, outerEnd, &len, tagSeq) == 0) {            /* sigAlg */
         p += len;
     } else if (mbedtls_asn1_get_tag(&p, outerEnd, &len, MBEDTLS_ASN1_NULL) == 0) {
         p += len;
@@ -366,15 +386,55 @@ static void sock_timeouts(int s, int ms)
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof ms);
 }
 
-static int recv_to_eof(int s, char **bodyOut)
+static const char *mem_find_n(const char *hay, size_t hlen, const char *needle)
+{
+    size_t i, nlen = strlen(needle);
+    if (nlen > hlen) return NULL;
+    for (i = 0; i + nlen <= hlen; i++)
+        if (memcmp(hay + i, needle, nlen) == 0) return hay + i;
+    return NULL;
+}
+
+/* 1 when buf holds a WHOLE HTTP response (full headers + the entire Content-Length body) and the
+ * body starts at *hdrEndOut. Unknown length (no Content-Length) => 0: keep reading until EOF.
+ * Never trust the peer to close the connection: Sunshine/Beast sometimes RST right after the
+ * response (a hard close with unread state), and a keep-alive that ignores "Connection: close"
+ * would otherwise stall us until the recv timeout - both used to kill the leg silently. */
+static int http_response_complete(const char *buf, size_t len, const char **hdrEndOut)
+{
+    const char *hdr, *hdrEnd, *p, *end = buf + len;
+    long contentLen = -1;
+    size_t bodyHave;
+    hdrEnd = mem_find_n(buf, len, "\r\n\r\n");
+    if (!hdrEnd) return 0;
+    hdr = hdrEnd + 4;
+    for (p = buf; p + 15 <= hdrEnd; p++) {                    /* case-insensitive "content-length:" */
+        const char *k = "content-length:";
+        int i, ok = 1;
+        for (i = 0; i < 15; i++) {
+            char c = p[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            if (c != k[i]) { ok = 0; break; }
+        }
+        if (ok) { contentLen = strtol(p + 15, NULL, 10); break; }
+    }
+    if (contentLen < 0) return 0;
+    bodyHave = len - (size_t)(hdr - buf);
+    if (bodyHave < (size_t)contentLen) return 0;
+    *hdrEndOut = hdr;
+    return 1;
+}
+
+/* reads a whole HTTP response. `leg` names the request in diagnostics: every way this can fail
+ * prints, so no leg ever dies silently again. */
+static int recv_response(int s, const char *leg, char **bodyOut)
 {
     size_t cap = 16384, len = 0;
     char *buf = (char *)malloc(cap);
-    char *hdr;
-    size_t hlen, blen;
-    char *body;
+    const char *hdr = NULL;
+    int finished = 0;
     if (!buf) return -1;
-    for (;;) {
+    while (!finished) {
         int n;
         if (len + 4096 > cap) {
             char *nb;
@@ -385,39 +445,66 @@ static int recv_to_eof(int s, char **bodyOut)
             buf = nb;
         }
         n = recv(s, buf + len, (int)(cap - len), 0);
-        if (n == 0) break;
-        if (n < 0) { free(buf); return -1; }
-        len += (size_t)n;
+        if (n > 0) {
+            len += (size_t)n;
+            if (http_response_complete(buf, len, &hdr)) finished = 1;    /* body complete: stop now */
+            continue;
+        }
+        if (n == 0) { finished = 1; break; }                  /* clean EOF: the body ended at the close */
+        {
+            int wsa = WSAGetLastError();
+            if ((wsa == WSAECONNRESET || wsa == WSAECONNABORTED)) {
+                if (http_response_complete(buf, len, &hdr)) { finished = 1; break; }
+                if (mem_find_n(buf, len, "\r\n\r\n")) {       /* headers + partial body survived: take it */
+                    fprintf(stderr, "[bench] %s: connection reset after %d bytes - using what arrived\n",
+                            leg, (int)len);
+                    finished = 1; break;
+                }
+            }
+            fprintf(stderr, "[bench] %s: HTTP recv failed (wsa=%d, %d bytes in)\n",
+                    leg, wsa, (int)len);
+            free(buf);
+            return -1;
+        }
     }
-    hdr = strstr(buf, "\r\n\r\n");
-    hlen = hdr ? (size_t)(hdr - buf) + 4 : len;
-    blen = len - hlen;
-    body = (char *)malloc(blen + 1);
-    if (!body) { free(buf); return -1; }
-    memcpy(body, buf + hlen, blen);
-    body[blen] = 0;
-    free(buf);
-    *bodyOut = body;
+    {
+        size_t hlen = hdr ? (size_t)(hdr - buf) : len;
+        size_t blen = len - hlen;
+        char *body = (char *)malloc(blen + 1);
+        if (!body) { free(buf); return -1; }
+        memcpy(body, buf + hlen, blen);
+        body[blen] = 0;
+        free(buf);
+        *bodyOut = body;
+    }
     return 0;
 }
 
-static int http_get_plain(const char *host, int port, const char *pathq, int timeoutMs, char **bodyOut)
+static int http_get_plain(const char *leg, const char *host, int port, const char *pathq,
+                          int timeoutMs, char **bodyOut)
 {
     char req[16384];
     int n, off = 0, s;
     s = sock_connect(host, port, 5000);
-    if (s < 0) return -1;
+    if (s < 0) {
+        fprintf(stderr, "[bench] %s: cannot connect %s:%d\n", leg, host, port);
+        return -1;
+    }
     sock_timeouts(s, timeoutMs);
     n = snprintf(req, sizeof req,
                  "GET %s HTTP/1.1\r\nHost: %s:%d\r\nAccept: */*\r\nConnection: close\r\n\r\n",
                  pathq, host, port);
     while (off < n) {
         int w = send(s, req + off, n - off, 0);
-        if (w <= 0) { closesocket(s); return -1; }
+        if (w <= 0) {
+            fprintf(stderr, "[bench] %s: HTTP send failed (wsa=%d)\n", leg, WSAGetLastError());
+            closesocket(s);
+            return -1;
+        }
         off += w;
     }
     {
-        int rc = recv_to_eof(s, bodyOut);
+        int rc = recv_response(s, leg, bodyOut);
         closesocket(s);
         return rc;
     }
@@ -472,6 +559,11 @@ static int http_get_tls(const char *host, int port, const char *pathq,
         if (mbedtls_ssl_conf_own_cert(&conf, &own, &key) != 0) goto out;
     }
     if (mbedtls_ssl_setup(&ssl, &conf) != 0) goto out;
+    /* The pinned certificate IS the identity check (Sunshine's CN/SAN never match its IP).
+     * mbedtls >=3.6 refuses VERIFY_REQUIRED outright unless the hostname decision is declared
+     * explicitly (-0x5D80 CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME); passing NULL says
+     * "intentionally no name check" - exactly the pinning semantics we want. */
+    if (serverPinnedPem && mbedtls_ssl_set_hostname(&ssl, NULL) != 0) goto out;
     mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, NULL);
     {
         int hs;
@@ -566,10 +658,15 @@ static void q_begin(char *q, size_t cap, const char *path)
 
 /* ---------------- pairing (the Pairing.c wire flow over our own mbedTLS) ---------------- */
 
+/* Drives the full pairing handshake synchronously - NOTHING else runs alongside it (no poll, no
+ * watchdog). Returns 0 paired, -1 failed BEFORE the host certificate (never paired), -2 failed
+ * AFTER it (handshake died mid-sequence: Sunshine keeps its side, but a fresh run starts a fresh
+ * getservercert+PIN cycle and replaces it). Every failure path prints its own line first. */
 static int do_pair(const char *addr, const char *certPem, const char *keyPem, const char *pin,
                    char **serverPemOut)
 {
     char q[9216], *body = NULL, *v;
+    int gotServercert = 0;
     unsigned char salt[PAIR_SALT_LEN], aesKey[16], hash[32];
     unsigned char challenge[PAIR_CHAL_LEN], clientSecret[PAIR_SECRET_LEN];
     unsigned char enc[64], dec[4096];
@@ -583,9 +680,11 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
 
     *serverPemOut = NULL;
 
-    /* 1: /serverinfo over plain HTTP (proves the direct GameStream HTTP path works too) */
+    /* 1: /serverinfo over plain HTTP (proves the direct GameStream HTTP path works too).
+     * A stale <paired> here is TOLERATED on purpose - we always run a fresh pairing, and a
+     * previous half-finished run on Sunshine must not stop us. */
     q_begin(q, sizeof q, "/serverinfo");
-    if (http_get_plain(addr, HTTP_PORT, q, 10000, &body) != 0) {
+    if (http_get_plain("serverinfo", addr, HTTP_PORT, q, 10000, &body) != 0) {
         fprintf(stderr, "[bench] cannot reach Sunshine GameStream HTTP at %s:%d (this leg is DIRECT)\n",
                 addr, HTTP_PORT);
         return -1;
@@ -593,6 +692,10 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
     v = xml_value(body, "appversion");
     printf("[bench] host appversion: %s\n", v ? v : "?");
     free(v);
+    v = xml_value(body, "paired");
+    if (v) printf("[bench] /serverinfo reports paired=%s (informational - starting a fresh pairing anyway)\n", v);
+    free(v);
+    fflush(stdout);
     free(body);
 
     /* aesKey = SHA256(salt || pin)[0..16) */
@@ -618,7 +721,9 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
     }
     printf("[bench] GET /pair getservercert: enter the PIN on Sunshine and click OK (waiting)...\n");
     fflush(stdout);
-    if (http_get_plain(addr, HTTP_PORT, q, 300000, &body) != 0) {
+    /* this leg legitimately BLOCKS for minutes on the PIN UI; only getservercert is allowed to
+     * stall, and nothing else may interrupt it. 5-minute socket timeout = "the dialog expired". */
+    if (http_get_plain("getservercert", addr, HTTP_PORT, q, 300000, &body) != 0) {
         fprintf(stderr, "[bench] getservercert failed (Sunshine down, or the PIN dialog expired)\n");
         return -1;
     }
@@ -644,14 +749,19 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
         if (!serverPem) return -1;
     }
     printf("[bench] host certificate received - pinned for the rest of pairing\n");
+    fflush(stdout);
+    gotServercert = 1;                     /* from here on a failure is -2, NOT "not paired" */
 
     /* 3: clientchallenge = ECB(aesKey, randomChallenge) */
     rand_bytes(challenge, sizeof challenge);
-    if (aes_ecb(1, aesKey, challenge, sizeof challenge, enc) != 0) goto done;
+    if (aes_ecb(1, aesKey, challenge, sizeof challenge, enc) != 0) {
+        fprintf(stderr, "[bench] clientchallenge: AES-ECB encrypt failed\n");
+        goto done;
+    }
     q_begin(q, sizeof q, "/pair");
     strncat(q, "&devicename=" DEVICE_NAME "&updateState=1&clientchallenge=", sizeof q - strlen(q) - 1);
     hex_encode(enc, PAIR_CHAL_LEN, q + strlen(q));
-    if (http_get_plain(addr, HTTP_PORT, q, 20000, &body) != 0) goto done;
+    if (http_get_plain("clientchallenge", addr, HTTP_PORT, q, 20000, &body) != 0) goto done;
     v = xml_value(body, "challengeresponse");
     free(body);
     if (!v) { fprintf(stderr, "[bench] no challengeresponse (is another pairing in progress?)\n"); goto done; }
@@ -664,7 +774,11 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
             fprintf(stderr, "[bench] bad challengeresponse\n");
             goto done;
         }
-        if (aes_ecb(0, aesKey, encResp, encLen, dec) != 0) { free(encResp); goto done; }
+        if (aes_ecb(0, aesKey, encResp, encLen, dec) != 0) {
+            free(encResp);
+            fprintf(stderr, "[bench] clientchallenge: AES-ECB decrypt of challengeresponse failed\n");
+            goto done;
+        }
         free(encResp);
     }
     /* dec = SHA256(challenge || serverCertSig || serverSecret) [32] || serverChallenge [16] */
@@ -686,11 +800,14 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
         if (sha256(cat, PAIR_CHAL_LEN + sigLen + PAIR_SECRET_LEN, hash) != 0) { free(cat); goto done; }
         free(cat);
     }
-    if (aes_ecb(1, aesKey, hash, PAIR_HASH_LEN, enc) != 0) goto done;
+    if (aes_ecb(1, aesKey, hash, PAIR_HASH_LEN, enc) != 0) {
+        fprintf(stderr, "[bench] serverchallengeresp: AES-ECB encrypt failed\n");
+        goto done;
+    }
     q_begin(q, sizeof q, "/pair");
     strncat(q, "&devicename=" DEVICE_NAME "&updateState=1&serverchallengeresp=", sizeof q - strlen(q) - 1);
     hex_encode(enc, PAIR_HASH_LEN, q + strlen(q));
-    if (http_get_plain(addr, HTTP_PORT, q, 20000, &body) != 0) goto done;
+    if (http_get_plain("serverchallengeresp", addr, HTTP_PORT, q, 20000, &body) != 0) goto done;
     v = xml_value(body, "pairingsecret");
     free(body);
     if (!v) { fprintf(stderr, "[bench] no pairingsecret - Sunshine answered paired=0 (wrong PIN?)\n"); goto done; }
@@ -698,7 +815,11 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
         size_t psLen = 0;
         unsigned char *ps = hex_decode(v, &psLen);
         free(v);
-        if (!ps || psLen <= PAIR_SECRET_LEN) { free(ps); goto done; }
+        if (!ps || psLen <= PAIR_SECRET_LEN) {
+            free(ps);
+            fprintf(stderr, "[bench] serverchallengeresp: pairingsecret is not valid hex/too short\n");
+            goto done;
+        }
         if (rsa_verify_pem(serverPem, ps, PAIR_SECRET_LEN, ps + PAIR_SECRET_LEN,
                            psLen - PAIR_SECRET_LEN) != 0) {
             free(ps);
@@ -709,7 +830,11 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
         free(der);
         der = NULL;
         if (pem_to_der(serverPem, &der, &derLen) != 0 ||
-            cert_signature_bytes(der, derLen, &sig, &sigLen) != 0) { free(ps); goto done; }
+            cert_signature_bytes(der, derLen, &sig, &sigLen) != 0) {
+            free(ps);
+            fprintf(stderr, "[bench] cannot parse the pinned host certificate (serverchallengeresp leg)\n");
+            goto done;
+        }
         {
             unsigned char *cat = (unsigned char *)malloc(PAIR_CHAL_LEN + sigLen + PAIR_SECRET_LEN);
             memcpy(cat, challenge, PAIR_CHAL_LEN);
@@ -730,6 +855,7 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
             unsigned char *payload;
             if (rsa_sign_pem(keyPem, clientSecret, PAIR_SECRET_LEN, &csig, &csigLen) != 0) {
                 free(ps);
+                fprintf(stderr, "[bench] clientpairingsecret: cannot sign our clientSecret\n");
                 goto done;
             }
             payload = (unsigned char *)malloc(PAIR_SECRET_LEN + csigLen);
@@ -743,7 +869,7 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
         }
         free(ps);
     }
-    if (http_get_plain(addr, HTTP_PORT, q, 20000, &body) != 0) goto done;
+    if (http_get_plain("clientpairingsecret", addr, HTTP_PORT, q, 20000, &body) != 0) goto done;
     v = xml_value(body, "paired");
     free(body);
     if (!v || strcmp(v, "1") != 0) {
@@ -775,6 +901,7 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
     }
 
     printf("[bench] PAIRING COMPLETE\n");
+    fflush(stdout);
     *serverPemOut = serverPem;
     serverPem = NULL;
     ret = 0;
@@ -782,6 +909,7 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
 done:
     free(der);
     free(serverPem);
+    if (ret != 0) ret = gotServercert ? -2 : -1;   /* mid-handshake vs never-paired */
     return ret;
 }
 
@@ -883,14 +1011,49 @@ static void exe_relative(char *out, size_t cap, const char *name)
     snprintf(out, cap, "%s%s", full, name);
 }
 
+/* Older gen-cert output wrote the BEGIN label without a trailing newline, so the base64 shared
+ * the label line. OpenSSL/Sunshine tolerate that; mbedTLS refuses the whole PEM (-0x2780).
+ * Insert the missing newline(s) so already-generated identity files (which Sunshine may already
+ * know) keep working - the bytes/DER never change. */
+static char *pem_repair(char *pem)
+{
+    char *r, *out, *w;
+    size_t extra = 0;
+    if (!pem) return NULL;
+    for (r = pem; (r = strstr(r, "-----BEGIN")) != NULL; r += 10) {
+        char *e = strstr(r + 10, "-----");
+        if (e && e[5] != '\n' && e[5] != '\r') extra++;
+    }
+    if (extra == 0) return pem;
+    out = (char *)malloc(strlen(pem) + extra + 1);
+    if (!out) return pem;
+    w = out; r = pem;
+    for (;;) {
+        char *b = strstr(r, "-----BEGIN");
+        if (!b) { strcpy(w, r); break; }
+        {
+            char *e = strstr(b + 10, "-----");
+            if (!e) { strcpy(w, r); break; }
+            e += 5;
+            memcpy(w, r, (size_t)(e - r)); w += (size_t)(e - r);
+            if (*e != '\n' && *e != '\r') *w++ = '\n';
+            r = e;
+        }
+    }
+    free(pem);
+    return out;
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wsa;
-    const char *addr = argc > 1 ? argv[1] : "10.10.10.21";
-    const char *appName = argc > 2 ? argv[2] : "Steam";
+    const char *addr = "10.10.10.21";
+    const char *appName = "Steam";
+    int pairOnly = 0, argi, pos = 0;
     char certPath[MAX_PATH], keyPath[MAX_PATH];
     char *certPem = NULL, *keyPem = NULL, *serverPem = NULL;
-    char *pin;
+    char *pin = NULL, pinEnv[16];
+    int pinOwned = 1, pairRc;
     SERVER_INFORMATION serverInfo;
     STREAM_CONFIGURATION streamConfig;
     DECODER_RENDERER_CALLBACKS dr;
@@ -903,30 +1066,65 @@ int main(int argc, char **argv)
     unsigned long long deadline;
 
     WSAStartup(MAKEWORD(2, 2), &wsa);
+    /* unbuffered stdout: log lines then appear in TRUE event order. With the default full
+     * buffering (a pipe under Git Bash) a status printf that came BEFORE an abort on stderr
+     * could only surface at process exit - which is what made the run look like a monitor
+     * thread had interrupted the blocking getservercert wait. There is no monitor: pairing
+     * is one synchronous call on the main thread, and the NOT PAIRED check below only ever
+     * runs after that whole handshake has completed or failed. */
+    setvbuf(stdout, NULL, _IONBF, 0);
     if (crypto_init() != 0) { fprintf(stderr, "[bench] mbedTLS DRBG init failed\n"); return 1; }
+
+    /* args: [addr] [app] [--pair-only].  --pair-only stops after PAIRING COMPLETE (no launch,
+     * no tunnel): the pairing legs are plain winsock + mbedTLS direct, so the offline mock
+     * (tools/bench/mock-sunshine.py) needs no relay at all. */
+    for (argi = 1; argi < argc; argi++) {
+        if (strcmp(argv[argi], "--pair-only") == 0) { pairOnly = 1; continue; }
+        if (pos == 0) addr = argv[argi];
+        else if (pos == 1) appName = argv[argi];
+        pos++;
+    }
 
     printf("=== Moonlight Overdrive bench player ===\n");
     printf("[bench] Sunshine: %s   app: \"%s\"   relay: %s:%d   RTSP->tunnel port %d\n",
            addr, appName, RELAY_HOST, RELAY_PORT, TUNNEL_RTSP_PORT);
 
-    if (ml_shim_init(RELAY_HOST, RELAY_PORT) != 0) {
-        fprintf(stderr, "[bench] CANNOT CONNECT: no tunnel relay at %s:%d.\n", RELAY_HOST, RELAY_PORT);
-        fprintf(stderr, "[bench] start one:  python tools/relay.py --tunnel-port %d --sunshine %s "
-                        "--rtsp-port 48010 --catch-ip 0.0.0.0\n", RELAY_PORT, addr);
-        return 1;
+    if (pairOnly) {
+        printf("[bench] --pair-only: the tunnel is not needed for pairing, skipping it\n");
+    } else {
+        if (ml_shim_init(RELAY_HOST, RELAY_PORT) != 0) {
+            fprintf(stderr, "[bench] CANNOT CONNECT: no tunnel relay at %s:%d.\n", RELAY_HOST, RELAY_PORT);
+            fprintf(stderr, "[bench] start one:  python tools/relay.py --tunnel-port %d --sunshine %s "
+                            "--rtsp-port 48010 --catch-ip 0.0.0.0\n", RELAY_PORT, addr);
+            return 1;
+        }
+        printf("[bench] tunnel up\n");
     }
-    printf("[bench] tunnel up\n");
 
     exe_relative(certPath, sizeof certPath, "bench-cert.pem");
     exe_relative(keyPath, sizeof keyPath, "bench-key.pem");
     if (bench_ensure_cert(certPath, keyPath) != 0) goto out;
-    certPem = bench_read_file(certPath);
-    keyPem = bench_read_file(keyPath);
+    certPem = pem_repair(bench_read_file(certPath));
+    keyPem = pem_repair(bench_read_file(keyPath));
     if (!certPem || !keyPem) { fprintf(stderr, "[bench] cannot read the identity files\n"); goto out; }
 
     LiSetLoggingCallback(log_line);
 
-    pin = LiGeneratePairingPin();
+    /* A FRESH PIN every run - every run is a new getservercert+PIN cycle, so a half-finished
+     * pairing from a previous run on Sunshine is superseded by the new salt/clientcert.
+     * MO_BENCH_PIN (4-10 chars) exists only for the deterministic offline mock test: the mock
+     * derives aesKey=SHA256(salt||pin)[:16] and must know the PIN to answer the challenges. */
+    {
+        const char *envPin = getenv("MO_BENCH_PIN");
+        if (envPin && strlen(envPin) >= 4 && strlen(envPin) <= 10) {
+            strncpy(pinEnv, envPin, sizeof pinEnv - 1);
+            pinEnv[sizeof pinEnv - 1] = 0;
+            pin = pinEnv;
+            pinOwned = 0;
+        } else {
+            pin = LiGeneratePairingPin();
+        }
+    }
     if (!pin) { fprintf(stderr, "[bench] PIN generation failed\n"); goto out; }
     printf("\n");
     printf("***********************************************************************\n");
@@ -934,12 +1132,28 @@ int main(int argc, char **argv)
     printf("***********************************************************************\n");
     fflush(stdout);
 
-    if (do_pair(addr, certPem, keyPem, pin, &serverPem) != 0) {
-        LiFreePairingPin(pin);
-        fprintf(stderr, "[bench] pairing state: NOT PAIRED - aborting\n");
+    /* one synchronous handshake: it blocks wherever it must (getservercert on the PIN UI) and
+     * returns only when the sequence is COMPLETE or DEAD. The verdict below belongs to the
+     * WHOLE handshake, never a mid-flight snapshot of it. */
+    pairRc = do_pair(addr, certPem, keyPem, pin, &serverPem);
+    if (pinOwned) LiFreePairingPin(pin);
+    fflush(stdout);                                  /* stdout strictly before stderr: no skew */
+    if (pairRc != 0) {
+        if (pairRc == -2)
+            fprintf(stderr, "[bench] pairing FAILED mid-handshake AFTER the host certificate "
+                            "(the failing leg is named above). A rerun starts a fresh "
+                            "getservercert+PIN cycle that replaces Sunshine's stale state.\n");
+        else
+            fprintf(stderr, "[bench] pairing state: NOT PAIRED - aborting\n");
         goto out;
     }
-    LiFreePairingPin(pin);
+
+    if (pairOnly) {
+        printf("[bench] --pair-only: pairing verified end to end - stopping before launch\n");
+        fflush(stdout);
+        rc = 0;
+        goto out;
+    }
 
     {
         int appid = find_appid(addr, serverPem, certPem, keyPem, appName);
