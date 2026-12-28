@@ -5,3 +5,5 @@ __pycache__/
 /spappstore.json
 /thirdparty/
 /tools/mltunnel/*.exe
+/tools/shim/*.exe
+/tools/shim/*.pdb
