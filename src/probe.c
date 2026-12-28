@@ -128,26 +128,55 @@ static int wait_for(u32 s, int writing, u32 ms)              /* 1 ready, 0 not y
   return r < 0 ? -1 : (r > 0 && a.count);
 }
 
-/* where to knock: an address from a file, then the gateways the unit learned */
+static void addr_text(char *out, int cap, u32 ip, u16 port);   /* defined with the tests */
+
+/* one "1.2.3.4" (or "server=1.2.3.4") on the file's first line, added if not already in the list */
+static int read_server_file(const wchar_t *path, const char *from, u32 *ip, int count, int most)
+{
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+  if (f == INVALID_HANDLE_VALUE) return count;
+  char t[64];
+  DWORD got;
+  if (ReadFile(f, t, sizeof t - 1, &got, 0) && got) {
+    t[got] = 0;
+    char *p = t, *eq = 0;
+    while (*p && *p != '\r' && *p != '\n') { if (*p == '=') eq = p; p++; }
+    *p = 0;
+    u32 v;
+    if (parse(eq ? eq + 1 : t, &v) && v) {
+      int known = 0;
+      for (int i = 0; i < count; i++) if (ip[i] == v) known = 1;
+      if (!known && count < most) {
+        char where[40];
+        addr_text(where, sizeof where, v, 0);
+        ip[count++] = v;
+        say("%s names the server %s", from, where);
+      }
+    }
+  }
+  CloseHandle(f);
+  return count;
+}
+
+/* where to knock: a stick's MoonProbe-server.txt, the app's own data\server.txt, then the gateways.
+ * The stick channel exists because the test PC is not always the network's gateway - e.g. two routed
+ * subnets - and nobody should rebuild a VBF to name an IP. */
 static int targets(u32 *ip, int most)
 {
   int count = 0;
   wchar_t path[340];
-  wsprintfW(path, L"%sdata\\server.txt", g_base);
-  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-  if (f != INVALID_HANDLE_VALUE) {
-    char t[64];
-    DWORD got;
-    if (ReadFile(f, t, sizeof t - 1, &got, 0) && got) {
-      t[got] = 0;
-      char *p = t, *eq = 0;
-      while (*p && *p != '\r' && *p != '\n') { if (*p == '=') eq = p; p++; }
-      *p = 0;
-      u32 v;
-      if (parse(eq ? eq + 1 : t, &v) && v) ip[count++] = v;
-    }
-    CloseHandle(f);
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(L"\\UH*", &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      wchar_t stick[340];
+      wsprintfW(stick, L"\\%s\\MoonProbe-server.txt", fd.cFileName);
+      count = read_server_file(stick, "the stick", ip, count, most);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
   }
+  wsprintfW(path, L"%sdata\\server.txt", g_base);
+  count = read_server_file(path, "the app", ip, count, most);
   if (n.adapters) {
     static u8 b[16384];
     DWORD size = sizeof b;

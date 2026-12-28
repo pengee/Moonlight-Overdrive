@@ -39,9 +39,10 @@ You need a USB stick formatted as **FAT32** and a PC with Python 3 in the Wi-Fi 
 
 The PC's own firewall must let the car through: Windows asks once - allow it, on private networks.
 
-The suite finds the PC as the network's gateway. If the PC is not the gateway, name it in a file
-`data\server.txt` on a second USB stick next to the app (`\HDD3\Qt\0x000000D5\app\data\server.txt`, one line:
-`192.168.1.23` or `server=192.168.1.23`).
+The suite always tries the network's gateway - perfect when the PC *is* the gateway (a hotspot the PC shares).
+When it is not (a routed second subnet, say), name the PC: put a one-line `MoonProbe-server.txt` in the **root of
+the USB stick** (`192.168.1.23` or `server=192.168.1.23`) - the suite reads every stick it finds, so a network
+change is an edit on the stick, never a rebuild. The gateway is still tested too; its lines you can ignore.
 
 ## Read the answers
 
