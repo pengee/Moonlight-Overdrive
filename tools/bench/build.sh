@@ -25,7 +25,7 @@ MLC=thirdparty/moonlight-common-c
 INC=(-I "$MLC/src" -I "$MLC/enet/include" -I "$MLC/nanors" -I "$MLC/nanors/deps/obl"
      -I tools/shim -I tools/mltunnel -I thirdparty/mbedtls/include -I build/expat)
 DEF=(-DNDEBUG -DUSE_MBEDTLS -DXML_STATIC
-     -DHAS_QOS_FLOWID=1 -DHAS_PQOS_FLOWID=1)
+     -DHAS_QOS_FLOWID=1 -DHAS_PQOS_FLOWID=1 -DML_DEBUG)   # ML_DEBUG: shim prints conversions/selects to stderr
 BASE=("${DEF[@]}" "${INC[@]}" -O2)
 
 objects=()
@@ -78,4 +78,29 @@ echo "[build] bench-smoke.exe"
     tools/shim/bench-smoke.c tools/shim/winshim.c tools/mltunnel/mltunnel.c \
     -lws2_32 -o tools/shim/bench-smoke.exe
 
-echo "[done] tools/bench/bench-player.exe + tools/shim/bench-smoke.exe"
+echo "[build] enet-probe.exe (real vendored ENet over the carrier; no pairing needed)"
+probe_objs=()
+for f in callbacks host list packet peer protocol win32; do
+    if ! "${CC[@]}" -O2 "${DEF[@]}" -I "$MLC/enet/include" -I tools/shim -I tools/mltunnel \
+            -include winshim.h -c "$MLC/enet/$f.c" -o "$OBJ/probe_enet_$f.o" > "$OBJ/last.log" 2>&1; then
+        echo "COMPILE FAILED: probe_enet_$f.o" >&2; cat "$OBJ/last.log" >&2; exit 1
+    fi
+    probe_objs+=("$OBJ/probe_enet_$f.o")
+done
+"${CC[@]}" -O2 -DML_DEBUG -I "$MLC/enet/include" -I tools/shim -I tools/mltunnel \
+    tools/shim/enet-probe.c "${probe_objs[@]}" tools/shim/winshim.c tools/mltunnel/mltunnel.c \
+    -lws2_32 -o tools/shim/enet-probe.exe
+
+echo "[build] enet-server.exe (REAL ENet on raw winsock - the carrier's control-loop test peer)"
+raw_objs=()
+for f in callbacks host list packet peer protocol win32; do
+    if ! "${CC[@]}" -O2 "${DEF[@]}" -I "$MLC/enet/include" \
+            -c "$MLC/enet/$f.c" -o "$OBJ/raw_enet_$f.o" > "$OBJ/last.log" 2>&1; then
+        echo "COMPILE FAILED: raw_enet_$f.o" >&2; cat "$OBJ/last.log" >&2; exit 1
+    fi
+    raw_objs+=("$OBJ/raw_enet_$f.o")
+done
+"${CC[@]}" -O2 -I "$MLC/enet/include" tools/shim/enet-server.c "${raw_objs[@]}" \
+    -lws2_32 -o tools/shim/enet-server.exe
+
+echo "[done] tools/bench/bench-player.exe + tools/shim/bench-smoke.exe + tools/shim/enet-probe.exe + tools/shim/enet-server.exe"
