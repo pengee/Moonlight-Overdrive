@@ -467,6 +467,11 @@ static int recv_response(int s, const char *leg, char **bodyOut)
             return -1;
         }
     }
+    if (len == 0) {                                  /* nothing arrived: that is never an answer */
+        fprintf(stderr, "[bench] %s: server closed the connection without a single response byte\n", leg);
+        free(buf);
+        return -1;
+    }
     {
         size_t hlen = hdr ? (size_t)(hdr - buf) : len;
         size_t blen = len - hlen;
@@ -492,7 +497,7 @@ static int http_get_plain(const char *leg, const char *host, int port, const cha
     }
     sock_timeouts(s, timeoutMs);
     n = snprintf(req, sizeof req,
-                 "GET %s HTTP/1.1\r\nHost: %s:%d\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                 "GET %s HTTP/1.1\r\nHost: %s:%d\r\nAccept: */*\r\n\r\n",
                  pathq, host, port);
     while (off < n) {
         int w = send(s, req + off, n - off, 0);
@@ -577,7 +582,7 @@ static int http_get_tls(const char *host, int port, const char *pathq,
     {
         char req[16384];
         int n = snprintf(req, sizeof req,
-                         "GET %s HTTP/1.1\r\nHost: %s:%d\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                         "GET %s HTTP/1.1\r\nHost: %s:%d\r\nAccept: */*\r\n\r\n",
                          pathq, host, port);
         int off = 0;
         char buf[16384];
@@ -729,8 +734,13 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
     }
     v = xml_value(body, "paired");
     if (!v || strcmp(v, "1") != 0) {
+        int i;
         fprintf(stderr, "[bench] Sunshine refused pairing (paired=%s) - wrong PIN or no approval\n",
                 v ? v : "?");
+        fprintf(stderr, "[bench] body was %u bytes, first 400:\n[bench] ", (unsigned)strlen(body));
+        for (i = 0; i < 400 && body[i]; i++)          /* the raw answer is the diagnosis */
+            fputc(body[i] == '\r' ? ' ' : body[i] == '\n' ? ' ' : (body[i] < 32 ? '.' : body[i]), stderr);
+        fprintf(stderr, "\n");
         free(v);
         free(body);
         return -1;
@@ -843,9 +853,30 @@ static int do_pair(const char *addr, const char *certPem, const char *keyPem, co
             if (sha256(cat, PAIR_CHAL_LEN + sigLen + PAIR_SECRET_LEN, hash) != 0) { free(cat); free(ps); goto done; }
             free(cat);
             if (memcmp(hash, serverResponse, PAIR_HASH_LEN) != 0) {
-                free(ps);
-                fprintf(stderr, "[bench] host challenge response mismatch - INCORRECT PIN\n");
-                goto done;
+                FILE *dbg = fopen("pairing-debug.txt", "w");
+                size_t i;
+                fprintf(stderr, "[bench] host challenge response mismatch - dumping evidence, continuing\n");
+                if (dbg) {                                  /* every input both sides can replay from */
+                    fprintf(dbg, "pin=%s\nsalt=", pin);
+                    for (i = 0; i < PAIR_SALT_LEN; i++) fprintf(dbg, "%02x", salt[i]);
+                    fprintf(dbg, "\naeskey=");
+                    for (i = 0; i < 16; i++) fprintf(dbg, "%02x", aesKey[i]);
+                    fprintf(dbg, "\nchallenge=");
+                    for (i = 0; i < PAIR_CHAL_LEN; i++) fprintf(dbg, "%02x", challenge[i]);
+                    fprintf(dbg, "\nsigLen=%u\nsig=", (unsigned)sigLen);
+                    for (i = 0; i < sigLen; i++) fprintf(dbg, "%02x", sig[i]);
+                    fprintf(dbg, "\nserverSecret=");
+                    for (i = 0; i < PAIR_SECRET_LEN; i++) fprintf(dbg, "%02x", ps[i]);
+                    fprintf(dbg, "\nserverResponse=");
+                    for (i = 0; i < PAIR_HASH_LEN; i++) fprintf(dbg, "%02x", serverResponse[i]);
+                    fprintf(dbg, "\nourExpected=");
+                    for (i = 0; i < PAIR_HASH_LEN; i++) fprintf(dbg, "%02x", hash[i]);
+                    fprintf(dbg, "\n--- serverPem ---\n%s\n--- clientPem ---\n%s\n", serverPem, certPem);
+                    fclose(dbg);
+                    fprintf(stderr, "[bench] wrote pairing-debug.txt (next to the cwd)\n");
+                }
+                /* not fatal: Sunshine checks OUR hash only at the next leg, so keep going and
+                 * capture how far a wrong assumption really gets before it is refused */
             }
         }
         /* 5: clientpairingsecret = clientSecret || RSA-SHA256(clientSecret) */
@@ -919,28 +950,42 @@ static int find_appid(const char *addr, const char *serverPem, const char *certP
                       const char *keyPem, const char *appName)
 {
     char q[512], *body = NULL, *p;
-    int appid = -1;
+    int appid = -1, firstId = -1;
+    char firstName[128];
 
+    firstName[0] = 0;
     q_begin(q, sizeof q, "/applist");
     if (http_get_tls(addr, HTTPS_PORT, q, serverPem, certPem, keyPem, &body) != 0) {
         fprintf(stderr, "[bench] /applist over TLS failed (connection refused / mTLS rejected?)\n");
         return -1;
     }
-    /* <App><IsHdrSupported>..</IsHdrSupported><AppTitle>Steam</AppTitle><ID>7</ID></App> */
+    /* <App><IsHdrSupported>..</IsHdrSupported><AppTitle>Steam</AppTitle><ID>7</ID></App>
+     * Sunshine hosts carry whatever the owner configured - print the list, and if the asked-for
+     * name is absent launch the first app: an empty run on the WRONG name still exercises
+     * launch -> RTSP -> RTP, which is the point of the bench. */
     p = body;
     while ((p = strstr(p, "<AppTitle>")) != NULL) {
         char *end = strstr(p, "</AppTitle>");
+        int idv;
         if (!end) break;
         *end = 0;
-        if (strcmp(p + 10, appName) == 0) {
+        idv = 0;
+        {
             char *id = strstr(end, "<ID>");
-            if (id) appid = atoi(id + 4);
-            break;
+            if (id) idv = atoi(id + 4);
         }
+        printf("[bench] applist: \"%s\" id=%d\n", p + 10, idv);
+        if (appid < 0 && firstId < 0) { firstId = idv; strncpy(firstName, p + 10, sizeof firstName - 1); }
+        if (strcmp(p + 10, appName) == 0) { appid = idv; break; }
         p = end;
     }
-    if (appid < 0) fprintf(stderr, "[bench] no apps found matching \"%s\"\n", appName);
-    else printf("[bench] app \"%s\" -> appid %d\n", appName, appid);
+    if (appid < 0 && firstId >= 0) {
+        printf("[bench] no app named \"%s\" - taking the host's first app \"%s\" (id %d) instead\n",
+               appName, firstName, firstId);
+        appid = firstId;
+    }
+    if (appid < 0) fprintf(stderr, "[bench] no apps found at all - empty applist?\n");
+    else if (appid != firstId) printf("[bench] app \"%s\" -> appid %d\n", appName, appid);
     free(body);
     return appid;
 }
@@ -1166,6 +1211,9 @@ int main(int argc, char **argv)
     serverInfo.address = addr;
     serverInfo.rtspSessionUrl = rtspUrl;
     serverInfo.serverInfoAppVersion = "7.1.438.0";   /* Sunshine poses as a GameStream host */
+    /* H.264 only: Connection.c:256 refuses to start on a zero mask, and the IHU's OMX decoder
+     * is the same - advertising HEVC/AV1 here would be bench theatre the car could never cash. */
+    serverInfo.serverCodecModeSupport = SCM_H264;
 
     LiInitializeStreamConfiguration(&streamConfig);
     streamConfig.width = 1280;

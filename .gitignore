@@ -12,3 +12,4 @@ __pycache__/
 /tools/bench/obj/
 /tools/bench/bench-cert.pem
 /tools/bench/bench-key.pem
+/tools/bench/pairing-debug.txt

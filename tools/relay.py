@@ -51,14 +51,17 @@ class Tunnel:
         self.writer.write(b"MOOLT1 OK\n")
         await self.writer.drain()
         print("[tunnel] unit said hello:", hello.decode(errors="replace").strip())
-        while True:
-            head = await self.reader.readexactly(3)
-            stream, size = struct.unpack(">BH", head)
-            payload = await self.reader.readexactly(size)
-            try:
-                await self.dispatch(stream, payload)
-            except Exception as e:            # a broken leg must not kill the tunnel
-                print("[tunnel] stream %d error: %r" % (stream, e))
+        try:
+            while True:
+                head = await self.reader.readexactly(3)
+                stream, size = struct.unpack(">BH", head)
+                payload = await self.reader.readexactly(size)
+                try:
+                    await self.dispatch(stream, payload)
+                except Exception as e:        # a broken leg must not kill the tunnel
+                    print("[tunnel] stream %d error: %r" % (stream, e))
+        except (asyncio.IncompleteReadError, ConnectionResetError, OSError) as e:
+            print("[tunnel] unit connection ended: %r" % (e,))   # bench exited: the server lives on
 
     async def dispatch(self, stream, payload):
         if stream == ST_RTSP:
@@ -75,7 +78,10 @@ class Tunnel:
         if self.rtsp_to is None:
             r, w = await asyncio.open_connection(self.sunshine, self.rtsp_port)
             self.rtsp_to = (r, w)
+            print("[rtsp] connected to Sunshine RTSP at %s:%d" % (self.sunshine, self.rtsp_port))
             asyncio.get_event_loop().create_task(self.rtsp_sunshine_bytes(r))
+        head = payload[:64].decode(errors="replace").replace("\r\n", " | ")
+        print("[rtsp] unit->sunshine %d bytes: %s" % (len(payload), head))
         if b"SETUP" in payload.upper():
             sid = None
             m_sid = STREAMID_RE.search(payload)
@@ -95,12 +101,25 @@ class Tunnel:
         await self.rtsp_to[1].drain()
 
     async def rtsp_sunshine_bytes(self, reader):
-        while True:
-            data = await reader.read(65536)
-            if not data:
-                break
-            self.writer.write(frame(ST_RTSP, data))
+        total = 0
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    print("[rtsp] Sunshine closed the RTSP leg (after %d bytes back)" % total)
+                    break
+                total += len(data)
+                print("[rtsp] sunshine->unit %d bytes" % len(data))
+                self.writer.write(frame(ST_RTSP, data))
+                await self.writer.drain()
+            # Tell the unit its side is closed too: a 0-length frame is the carrier's EOF marker.
+            # common-c reads the RTSP response "until the server closes the connection" - without
+            # this the response is complete but the recv loop waits for a close that never arrives.
+            self.writer.write(frame(ST_RTSP, b""))
             await self.writer.drain()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError) as e:
+            print("[rtsp] cannot report leg end to unit: %r" % (e,))   # unit went first; nothing to do
+        self.rtsp_to = None                 # next SETUP/OPTIONS from the unit opens a fresh leg
 
     async def bind_media(self, stream, port):
         bound = self.udp.get(stream)
@@ -128,7 +147,10 @@ class Tunnel:
             transport, proto = await loop.create_datagram_endpoint(
                 lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, 0))
             self.udp_out[stream] = (transport, proto)
-        self.udp_out[stream][1].sendto(payload, (self.sunshine, MEDIA_SEND_PORT[stream]))
+            print("[media] ping face for %s on %s:%d -> %s:%d" % (
+                MEDIA[stream], self.catch_ip, transport.get_extra_info("sockname")[1],
+                self.sunshine, MEDIA_SEND_PORT[stream]))
+        self.udp_out[stream][0].sendto(payload, (self.sunshine, MEDIA_SEND_PORT[stream]))
 
     # ---- control: frames <-> loopback ENet (Sunshine accepts any source; clientrandom binds it) ----
     async def control_out(self, payload):
@@ -137,9 +159,17 @@ class Tunnel:
             transport, proto = await loop.create_datagram_endpoint(
                 lambda: _ControlFace(self), local_addr=(self.catch_ip, 0))
             self.control_sock = (transport, proto)
+            print("[control] face open: %s -> %s:47999" % (
+                transport.get_extra_info("sockname"), self.sunshine))
+        self.control_n_out = getattr(self, "control_n_out", 0) + 1
+        if self.control_n_out <= 3:
+            print("[control] unit->sunshine #%d %d bytes" % (self.control_n_out, len(payload)))
         self.control_sock[1].transport.sendto(payload, (self.sunshine, 47999))
 
     def control_back(self, payload):
+        self.control_n_in = getattr(self, "control_n_in", 0) + 1
+        if self.control_n_in <= 3:
+            print("[control] sunshine->unit #%d %d bytes" % (self.control_n_in, len(payload)))
         self.writer.write(frame(ST_CONTROL, payload))
 
 

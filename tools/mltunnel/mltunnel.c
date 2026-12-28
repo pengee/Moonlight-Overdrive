@@ -51,6 +51,7 @@ typedef struct {
 struct mtunnel {
   SOCKET fd;
   volatile int alive;
+  volatile unsigned char eof[MT_STREAMS];   /* relay sent a 0-length frame: this stream's peer closed */
   mt_lock lk;
   mt_thr th;
   mt_queue q[MT_STREAMS];
@@ -84,7 +85,13 @@ static void *reader_main(void *arg)
     if (read_full(t, head, 3)) break;
     int stream = head[0];
     int len = (head[1] << 8) | head[2];
-    if (stream >= MT_STREAMS || len <= 0 || len > MT_MAXMSG) break;      /* protocol: dead */
+    if (stream >= MT_STREAMS || len < 0 || len > MT_MAXMSG) break;       /* protocol: dead */
+    if (len == 0) {                                                      /* EOF marker for one stream */
+      mt_lock_take(&t->lk);
+      t->eof[stream] = 1;
+      mt_lock_give(&t->lk);
+      continue;
+    }
     unsigned char *buf = (unsigned char *)malloc(len);
     if (!buf) break;
     if (read_full(t, buf, len)) { free(buf); break; }
@@ -199,6 +206,10 @@ int mt_send(mtunnel *t, int stream, const void *data, int len)
       n -= sent;
     }
   }
+  if (ok) t->eof[stream] = 0;
+  /* Clearing EOF on send is what makes the carrier survive RTSP's one-connection-per-request
+   * style: the relay's EOF ends the CURRENT leg, our next send opens the next one - and
+   * ordering on the wire guarantees the new leg's EOF can only arrive after this send. */
   mt_lock_give(&t->lk);
   if (!ok) t->alive = 0;
   return ok ? 0 : -1;
@@ -225,6 +236,7 @@ int mt_recv(mtunnel *t, int stream, void *buf, int cap, int timeout_ms)
     }
     mt_lock_give(&t->lk);
     if (out >= 0) return out;
+    if (t->eof[stream]) return -2;                                      /* drained + peer closed = EOF */
     if (waited >= (unsigned long long)timeout_ms) return 0;
     mt_sleep_ms(2);
     waited += 2;
@@ -234,6 +246,7 @@ int mt_recv(mtunnel *t, int stream, void *buf, int cap, int timeout_ms)
 int mt_readable(mtunnel *t, int stream)
 {
   if (!t || stream < 0 || stream >= MT_STREAMS) return 0;
+  if (t->eof[stream]) return 1;   /* readable so select() wakes; mt_recv then returns -2 */
   mt_lock_take(&t->lk);
   int r = t->q[stream].count > 0;
   mt_lock_give(&t->lk);

@@ -61,6 +61,8 @@ typedef struct {
     int guess_stream;                       /* stream inferred from a sendto() destination port (0 = none) */
     int rcv_ms;                             /* SO_RCVTIMEO in ms, -1 = unset */
     int nonblocking;                        /* from ioctlsocket(FIONBIO) */
+    struct sockaddr_storage dest;           /* last sendto()/WSASendMsg() destination ... */
+    int destlen;                            /* ... so replies can look like they came FROM it */
 } ml_slot;
 
 typedef struct { int used; SOCKET real; int slot; } ml_map;
@@ -308,9 +310,21 @@ static void ml_pump_status(void)
 
 /* The destination of a datagram names its stream (47999 control, 47998 video, 48000 audio).
  * Record that on the sending socket unless the wire already said better. */
-static void ml_note_dest(ml_slot *sl, unsigned short port)
+static void ml_note_dest(ml_slot *sl, const struct sockaddr *to, int tolen)
 {
     int stream;
+    unsigned short port;
+
+    if (!to) return;
+    port = ml_port_of(to);
+
+    /* The reply must look like it came from the peer we sent to: ENet matches connect
+     * answers against the address it dialed and throws anything else at another peer. */
+    if (tolen == (int)sizeof(struct sockaddr_in) || tolen == (int)sizeof(struct sockaddr_in6)) {
+        ml_lock();
+        if (sl->used) { memcpy(&sl->dest, to, (size_t)tolen); sl->destlen = tolen; }
+        ml_unlock();
+    }
 
     switch (port) {
     case ML_PORT_CONTROL: stream = ML_STREAM_CONTROL; break;
@@ -345,6 +359,21 @@ static void ml_fill_in4(struct sockaddr *a, int *len, int port)
     if (a && len) {
         if (*len > (int)sizeof in) *len = (int)sizeof in;
         memcpy(a, &in, *len);
+    }
+}
+
+/* Source address for a fake recv: the last destination we sent to (loopback-of-ourselves),
+ * falling back to the Sunshine peer port for sockets that never sent anything. */
+static void ml_fill_from(ml_slot *sl, struct sockaddr *a, int *len)
+{
+    if (sl->destlen > 0) {
+        if (a && len) {
+            int n = sl->destlen;
+            if (*len > n) *len = n;
+            memcpy(a, &sl->dest, (size_t)n);
+        }
+    } else {
+        ml_fill_in4(a, len, ML_PEER_PORT);
     }
 }
 
@@ -498,10 +527,10 @@ int ml_shim_send(SOCKET s, const char *d, int len, int flags)
 int ml_shim_sendto(SOCKET s, const char *d, int len, int flags, const struct sockaddr *to, int tolen)
 {
     ml_slot *sl = ml_resolve(s);
-    (void)flags; (void)tolen;
+    (void)flags;
     if (sl) {
-        /* the relay re-homes every datagram; the destination only matters to name the stream */
-        ml_note_dest(sl, ml_port_of(to));
+        /* the relay re-homes every datagram; the destination names the stream and the reply's source */
+        ml_note_dest(sl, to, tolen);
 #ifdef ML_DEBUG
         fprintf(stderr, "[shim] sendto slot %d th %lu stream %d len %d\n",
                 ml_slot_index(sl), GetCurrentThreadId(), ml_slot_stream(sl), len);
@@ -544,7 +573,7 @@ int ml_shim_recvfrom(SOCKET s, char *d, int len, int flags, struct sockaddr *fro
 #endif
         if (n > 0) {
             InterlockedIncrement(&g_rx_count[ml_slot_stream(sl)]);
-            if (from && fromlen) ml_fill_in4(from, fromlen, ML_PEER_PORT);
+            if (from && fromlen) ml_fill_from(sl, from, fromlen);
             return n;
         }
         if (n == 0) { SetLastError(WSAETIMEDOUT); return 0; }   /* the LastSocketError() convention */
@@ -567,6 +596,9 @@ int ml_shim_recv(SOCKET s, char *d, int len, int flags)
             InterlockedIncrement(&g_rx_count[ml_slot_stream(sl)]);
             return n;
         }
+        if (n == -2) return 0;                      /* carrier EOF: the relay's peer closed - real recv()
+                                                     * says the same thing: 0. common-c's RTSP loop reads
+                                                     * "until the server closes" and NEEDS to see this. */
         if (n == 0) { SetLastError(WSAETIMEDOUT); return 0; }
         SetLastError(WSAECONNRESET);
         return SOCKET_ERROR;
@@ -755,13 +787,18 @@ int ml_shim_WSASendMsg(SOCKET s, LPWSAMSG lpMsg, unsigned long dwFlags, LPDWORD 
         DWORD i;
         if (!g_tunnel) { SetLastError(WSAENETDOWN); return SOCKET_ERROR; }
         /* ENet sends with the peer address in msg.name - same destination mapping as sendto() */
-        if (lpMsg->name) ml_note_dest(sl, ml_port_of(lpMsg->name));
+        if (lpMsg->name) ml_note_dest(sl, lpMsg->name, (int)lpMsg->namelen);
         for (i = 0; i < lpMsg->dwBufferCount && total < sizeof flat; i++) {
             DWORD n = lpMsg->lpBuffers[i].len;
             if (total + n > sizeof flat) n = (DWORD)sizeof flat - total;
             memcpy(flat + total, lpMsg->lpBuffers[i].buf, n);
             total += n;
         }
+#ifdef ML_DEBUG
+        fprintf(stderr, "[shim] WSASendMsg slot %d th %lu stream %d len %lu to port %d\n",
+                ml_slot_index(sl), (unsigned long)GetCurrentThreadId(), ml_slot_stream(sl),
+                (unsigned long)total, lpMsg->name ? (int)ml_port_of(lpMsg->name) : -1);
+#endif
         if (mt_send(g_tunnel, ml_slot_stream(sl), flat, (int)total) != 0) {
             SetLastError(WSAENETDOWN);       /* ENet treats this as transient; its timeouts do the killing */
             return SOCKET_ERROR;
@@ -786,6 +823,11 @@ int ml_shim_WSARecvMsg(SOCKET s, LPWSAMSG lpMsg, LPDWORD lpNumberOfBytesRecvd,
         if (!g_tunnel) { SetLastError(WSAECONNRESET); return SOCKET_ERROR; }
         ml_pump_status();
         n = mt_recv(g_tunnel, ml_slot_stream(sl), flat, sizeof flat, ml_slot_wait_ms(sl));
+#ifdef ML_DEBUG
+        if (n != 0)
+            fprintf(stderr, "[shim] WSARecvMsg slot %d th %lu stream %d -> n=%d\n",
+                    ml_slot_index(sl), GetCurrentThreadId(), ml_slot_stream(sl), n);
+#endif
         if (n == 0) { SetLastError(sl->nonblocking ? WSAEWOULDBLOCK : WSAETIMEDOUT); return SOCKET_ERROR; }
         if (n < 0) { SetLastError(WSAECONNRESET); return SOCKET_ERROR; }
         InterlockedIncrement(&g_rx_count[ml_slot_stream(sl)]);
@@ -798,7 +840,7 @@ int ml_shim_WSARecvMsg(SOCKET s, LPWSAMSG lpMsg, LPDWORD lpNumberOfBytesRecvd,
         if (lpMsg->name) {
             int len = (int)lpMsg->namelen;
             if (len < (int)sizeof(struct sockaddr_in)) len = (int)sizeof(struct sockaddr_in);
-            ml_fill_in4(lpMsg->name, &len, ML_PEER_PORT);
+            ml_fill_from(sl, lpMsg->name, &len);
             lpMsg->namelen = (DWORD)len;
         } else {
             lpMsg->namelen = 0;
