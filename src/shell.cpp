@@ -12,17 +12,18 @@
 
 static const struct {
   QByteArrayData data[8];
-  char chars[56];
+  char chars[55];                                          /* the texts end at byte 53; C adds a terminator at 54 */
 } shell_strings = {
-  { /* offset = where the text starts, counted from its own entry */
+  { /* offset = where the text starts, counted from its own entry; the texts sit at:
+       ProbeShell 0, onWill 11, "" 18, onDid 19, onFull 25, onRunAll 32, onFrame 41, noop 49 */
     { -1, 10, 0, 8 * 16 - 0 * 16 + 0 },      /* 0 "ProbeShell" */
     { -1, 6, 0, 8 * 16 - 1 * 16 + 11 },      /* 1 "onWill" */
     { -1, 0, 0, 8 * 16 - 2 * 16 + 18 },      /* 2 "" */
     { -1, 5, 0, 8 * 16 - 3 * 16 + 19 },      /* 3 "onDid" */
-    { -1, 7, 0, 8 * 16 - 4 * 16 + 25 },      /* 4 "onFull" */
-    { -1, 8, 0, 8 * 16 - 5 * 16 + 33 },      /* 5 "onRunAll" */
-    { -1, 8, 0, 8 * 16 - 6 * 16 + 42 },      /* 6 "onFrame" */
-    { -1, 4, 0, 8 * 16 - 7 * 16 + 51 },      /* 7 "noop" */
+    { -1, 6, 0, 8 * 16 - 4 * 16 + 25 },      /* 4 "onFull" */
+    { -1, 8, 0, 8 * 16 - 5 * 16 + 32 },      /* 5 "onRunAll" */
+    { -1, 7, 0, 8 * 16 - 6 * 16 + 41 },      /* 6 "onFrame" */
+    { -1, 4, 0, 8 * 16 - 7 * 16 + 49 },      /* 7 "noop" */
   },
   "ProbeShell\0onWill\0\0onDid\0onFull\0onRunAll\0onFrame\0noop\0"
 };
