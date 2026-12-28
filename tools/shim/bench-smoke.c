@@ -10,6 +10,12 @@
  *   3. video    : thread registered as stream 2; fake UDP socket recvfrom()s a frame that main
  *                 injects as raw UDP to 127.0.0.1:5000; second frame arrives via shim select()
  *   4. control  : thread registered as stream 1; sendto/recvfrom round trip vs the fake echo
+ *   5. wirectl  : NO thread registration; a plain sendto to :47999 names stream 1 on the sending
+ *                 socket itself, and the echo comes back to that socket (destination-derived mapping)
+ *   6. wirevid  : NO thread registration; a video SETUP (streamid=0) advertises the fake socket's
+ *                 OWN synthetic port (getsockname); the relay's STATUS frame maps the slot by that
+ *                 port, and a UDP frame injected to it arrives via recvfrom on a socket that was
+ *                 never sendto'd (wire-derived mapping - what unmodified common-c threads get)
  *
  * Run: relay.py and tools/mltunnel/fake-sunshine.py must be up on 127.0.0.1. */
 #include "winshim.h"
@@ -182,9 +188,71 @@ int main(void)
     CHECK(wr == WAIT_OBJECT_0 && g_ctl_res == 1, "control round trip on stream 1 (E: echoed)");
     CloseHandle(hctl);
 
+    /* ---- wire leg A: destination-derived mapping, NO thread registration (main thread) ---- */
+    {
+        SOCKET s5;
+        struct sockaddr_in dst, from;
+        char buf5[256];
+        unsigned long c1_before = ml_shim_stream_rx_count(1);
+        int n5, fromlen;
+
+        in4(&dst, 47999);
+        s5 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        CHECK(s5 != INVALID_SOCKET, "wire-A socket (unregistered thread)");
+        n5 = sendto(s5, "WSM-CTL-PING", 12, 0, (struct sockaddr *)&dst, sizeof dst);
+        CHECK(n5 == 12, "wire-A sendto :47999 rides stream 1 by destination alone");
+        fromlen = sizeof from;
+        n5 = recvfrom(s5, buf5, sizeof buf5, 0, (struct sockaddr *)&from, &fromlen);
+        CHECK(n5 == 14 && memcmp(buf5, "E:WSM-CTL-PING", 14) == 0,
+              "wire-A echo returns to the same socket via its derived mapping");
+        CHECK(ml_shim_stream_rx_count(1) == c1_before + 1, "wire-A rx counted on stream 1");
+        closesocket(s5);
+    }
+
+    /* ---- wire leg B: STATUS-derived mapping; the socket never sends, NO thread registration ---- */
+    {
+        SOCKET s6, raw2;
+        struct sockaddr_in me, from;
+        char setup6[256], buf6[256];
+        int synth_port, n6, fromlen;
+        unsigned long c2_before = ml_shim_stream_rx_count(2);
+
+        s6 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        CHECK(s6 != INVALID_SOCKET, "wire-B socket (never sendto'd)");
+        memset(&me, 0, sizeof me);
+        me.sin_family = AF_INET;
+        CHECK(bind(s6, (struct sockaddr *)&me, sizeof me) == 0, "wire-B bind");
+        {
+            struct sockaddr_in name;
+            int namelen = sizeof name;
+            CHECK(getsockname(s6, (struct sockaddr *)&name, &namelen) == 0, "wire-B getsockname");
+            synth_port = ntohs(name.sin_port);          /* the synthetic 40000+slot */
+        }
+
+        snprintf(setup6, sizeof setup6,
+                 "SETUP rtsp://127.0.0.1:47989/streamid=0 RTP/AVP/RMPT\r\nCSeq: 9\r\n"
+                 "Transport: RTP/AVP/RMPT;unicast;client_port=%d-%d\r\n\r\n", synth_port, synth_port + 1);
+        CHECK(send(rtsp, setup6, (int)strlen(setup6), 0) == (int)strlen(setup6),
+              "wire-B video SETUP advertises the socket's own synthetic port");
+        Sleep(200);                                     /* STATUS arrives; relay catches the port */
+
+        raw2 = WSASocketA(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, 0);
+        in4(&me, synth_port);
+        n6 = sendto(raw2, "VIDFRAME-W1!", 12, 0, (struct sockaddr *)&me, sizeof me);
+        CHECK(n6 == 12, "wire-B UDP injected to the synthetic port");
+
+        fromlen = sizeof from;
+        n6 = recvfrom(s6, buf6, sizeof buf6, 0, (struct sockaddr *)&from, &fromlen);
+        CHECK(n6 == 12 && memcmp(buf6, "VIDFRAME-W1!", 12) == 0,
+              "wire-B recvfrom got the frame: STATUS mapped the slot to stream 2 without any registration");
+        CHECK(ml_shim_stream_rx_count(2) == c2_before + 1, "wire-B rx counted on stream 2");
+        closesocket(raw2);
+        closesocket(s6);
+    }
+
     closesocket(rtsp);                       /* frees the fake slot; the tunnel stays open */
     CHECK(mt_alive(ml_shim_tunnel()), "tunnel still alive after rtsp close");
     ml_shim_shutdown();
-    printf("bench-shim: rtsp + video + control through the real relay - green\n");
+    printf("bench-shim: rtsp + video + control + wire-mapping through the real relay - green\n");
     return 0;
 }

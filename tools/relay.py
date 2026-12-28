@@ -19,6 +19,8 @@ import sys
 ST_RTSP, ST_CONTROL, ST_VIDEO, ST_AUDIO, ST_STATUS = 0, 1, 2, 3, 4
 MEDIA = {ST_VIDEO: "video", ST_AUDIO: "audio"}
 CLIENT_PORT_RE = re.compile(rb"client_port=(\d+)", re.I)      # it rides the Transport header, not the SETUP line
+STREAMID_RE = re.compile(rb"streamid=([A-Za-z0-9]+)", re.I)   # new protocol: streamid=video/0/0 or audio/0/0
+MEDIA_SEND_PORT = {ST_VIDEO: 47998, ST_AUDIO: 48000}          # Sunshine receives pings on its RTP ports
 
 
 def frame(stream: int, payload: bytes) -> bytes:
@@ -28,15 +30,17 @@ def frame(stream: int, payload: bytes) -> bytes:
 class Tunnel:
     """One unit connection: multiplexes frames and the Sunshine legs it implies."""
 
-    def __init__(self, reader, writer, sunshine: str, catch_ip: str = "127.0.0.1"):
+    def __init__(self, reader, writer, sunshine: str, catch_ip: str = "127.0.0.1", rtsp_port: int = 47989):
         self.reader, self.writer = reader, writer
         self.sunshine = sunshine
         # Sunshine sends RTP to its RTSP peer = whoever runs this relay: loopback when Sunshine is
         # local, the LAN interface (0.0.0.0) when it lives on another machine.
         self.catch_ip = catch_ip
-        self.setups = 0                      # video first, then audio - like the SDP
-        self.udp = {}                        # stream -> (endpoint, transport) catchers
-        self.rtsp_to = None                  # (reader, writer) to 47989
+        self.rtsp_port = rtsp_port           # base+0 on old Sunshine; new Sunshine moved RTSP to base+21
+        self.setups = 0                      # legacy order (video, then audio) when no streamid is present
+        self.udp = {}                        # stream -> (endpoint, transport) catchers on SETUP client_port
+        self.udp_out = {}                    # stream -> (endpoint, transport) ping-reflection faces (new Sunshine)
+        self.rtsp_to = None                  # (reader, writer) to the RTSP port
         self.control_sock = None             # relay-side ENet face
 
     async def run(self):
@@ -61,19 +65,30 @@ class Tunnel:
             await self.rtsp_client_bytes(payload)
         elif stream == ST_CONTROL:
             await self.control_out(payload)
+        elif stream in (ST_VIDEO, ST_AUDIO):
+            await self.media_out(stream, payload)
         else:
             print("[tunnel] unexpected stream %d (%d bytes)" % (stream, len(payload)))
 
     # ---- RTSP: forward to Sunshine, mine the SETUP lines on the way ----
     async def rtsp_client_bytes(self, payload):
         if self.rtsp_to is None:
-            r, w = await asyncio.open_connection(self.sunshine, 47989)
+            r, w = await asyncio.open_connection(self.sunshine, self.rtsp_port)
             self.rtsp_to = (r, w)
             asyncio.get_event_loop().create_task(self.rtsp_sunshine_bytes(r))
         if b"SETUP" in payload.upper():
+            sid = None
+            m_sid = STREAMID_RE.search(payload)
+            if m_sid:
+                sid = m_sid.group(1).lower()
             for m in CLIENT_PORT_RE.finditer(payload):
                 port = int(m.group(1))
-                want = ST_VIDEO if self.setups == 0 else ST_AUDIO
+                if sid in (b"video", b"0"):       # new protocol names the stream; old SDP order does not
+                    want = ST_VIDEO
+                elif sid in (b"audio", b"1"):
+                    want = ST_AUDIO
+                else:
+                    want = ST_VIDEO if self.setups == 0 else ST_AUDIO
                 self.setups += 1
                 await self.bind_media(want, port)    # bind BEFORE forwarding: Sunshine may push
         self.rtsp_to[1].write(payload)               # RTP the moment the 200 OK leaves
@@ -88,20 +103,39 @@ class Tunnel:
             await self.writer.drain()
 
     async def bind_media(self, stream, port):
+        bound = self.udp.get(stream)
+        if bound and bound[2] == port:
+            return                                  # already catching exactly this port
+        if bound:
+            bound[1].close()                        # SETUP re-negotiated the port
         loop = asyncio.get_event_loop()
-        transport, proto = await loop.create_datagram_endpoint(
-            lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, port))
-        self.udp[stream] = (proto, transport)
+        try:
+            transport, proto = await loop.create_datagram_endpoint(
+                lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, port))
+        except OSError as e:                        # another stream holds this port (new Sunshine
+            print("[media] cannot catch %s on %s:%d: %r" % (MEDIA[stream], self.catch_ip, port, e))
+            return
+        self.udp[stream] = (proto, transport, port)
         print("[media] %s caught on %s:%d" % (MEDIA[stream], self.catch_ip, port))
         self.writer.write(frame(ST_STATUS, ('{"bound":"%s","port":%d}' % (MEDIA[stream], port)).encode()))
         await self.writer.drain()
+
+    # ---- media out (new Sunshine): RTP destination is learned from the source of our pings, so
+    # frames leave on a socket of their own and everything that comes back rides the same stream ----
+    async def media_out(self, stream, payload):
+        if stream not in self.udp_out:
+            loop = asyncio.get_event_loop()
+            transport, proto = await loop.create_datagram_endpoint(
+                lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, 0))
+            self.udp_out[stream] = (transport, proto)
+        self.udp_out[stream][1].sendto(payload, (self.sunshine, MEDIA_SEND_PORT[stream]))
 
     # ---- control: frames <-> loopback ENet (Sunshine accepts any source; clientrandom binds it) ----
     async def control_out(self, payload):
         loop = asyncio.get_event_loop()
         if self.control_sock is None:
             transport, proto = await loop.create_datagram_endpoint(
-                lambda: _ControlFace(self), local_addr=("127.0.0.1", 0))
+                lambda: _ControlFace(self), local_addr=(self.catch_ip, 0))
             self.control_sock = (transport, proto)
         self.control_sock[1].transport.sendto(payload, (self.sunshine, 47999))
 
@@ -138,9 +172,12 @@ async def main():
     ap.add_argument("--catch-ip", default="127.0.0.1",
                     help="interface the RTP catch sockets bind to: loopback when Sunshine runs "
                          "beside the relay, 0.0.0.0 when it is on another machine")
+    ap.add_argument("--rtsp-port", type=int, default=47989,
+                    help="Sunshine's RTSP port: base+0 on old Sunshine (default), base+21 = 48010 "
+                         "on current main (it moved RTSP off the GameStream HTTP port)")
     a = ap.parse_args()
     server = await asyncio.start_server(
-        lambda r, w: Tunnel(r, w, a.sunshine, a.catch_ip).run(), "0.0.0.0", a.tunnel_port)
+        lambda r, w: Tunnel(r, w, a.sunshine, a.catch_ip, a.rtsp_port).run(), "0.0.0.0", a.tunnel_port)
     print("[relay] tunnel listening on %d, Sunshine at %s (pairing 47984 goes direct, not through us)"
           % (a.tunnel_port, a.sunshine))
     async with server:

@@ -15,9 +15,12 @@
  * its real socket is closed and the REAL handle value is remembered in a side map pointing at a
  * fake slot (stream 0), because common-c keeps using the handle it got from socket().
  *
- * The stream a datagram fake rides is decided by the CALLING THREAD, not the port: the bench
- * harness calls ml_shim_thread_stream() at worker-thread entry (video 2, audio 3, control/ENet 1;
- * default 0 = rtsp/main).
+ * The stream a datagram fake rides is derived from the WIRE (so unmodified common-c threads work):
+ * relay STATUS frames {"bound":"video","port":N} map the fake slot whose synthetic local port
+ * (getsockname: 40000+slot) equals N onto that media's stream, and a sendto()/WSASendMsg() to
+ * :47999/:47998/:48000 maps the sending socket onto control/video/audio (STATUS wins). The
+ * per-thread registration below survives only as the bench-harness fallback for sockets that have
+ * neither (video 2, audio 3, control/ENet 1; default 0 = rtsp/main).
  *
  * Note: we deliberately do NOT macro `close` - on Windows that name is the CRT file-close;
  * common-c/enet close sockets with closesocket() there, which we do cover.
@@ -39,9 +42,12 @@ int ml_shim_init(const char *relay_host, int relay_port);   /* 0 ok, -1 failed *
 void ml_shim_shutdown(void);
 mtunnel *ml_shim_tunnel(void);                              /* NULL before init */
 
-/* ---- thread -> stream registration (default stream for unregistered threads is 0) ---- */
+/* ---- thread -> stream registration: FALLBACK only (wire-derived mapping wins); 0 = rtsp/main ---- */
 void ml_shim_thread_stream(int id);
 int ml_shim_thread_stream_get(void);
+
+/* ---- datagrams the shim has delivered off each stream (0..4) - bench instrumentation ---- */
+unsigned long ml_shim_stream_rx_count(int stream);
 
 /* ---- shim entry points (reached through the macros at the bottom) ---- */
 SOCKET ml_shim_socket(int af, int type, int proto);

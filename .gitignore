@@ -7,3 +7,8 @@ __pycache__/
 /tools/mltunnel/*.exe
 /tools/shim/*.exe
 /tools/shim/*.pdb
+/tools/bench/*.exe
+/tools/bench/*.pdb
+/tools/bench/obj/
+/tools/bench/bench-cert.pem
+/tools/bench/bench-key.pem

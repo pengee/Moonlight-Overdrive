@@ -35,16 +35,30 @@
 
 #define ML_RTSP_PORT   47989                /* the one TCP port that converts to a fake stream-0 socket */
 #define ML_DEFAULT_RCV_MS 5000              /* recvfrom on a fake with no SO_RCVTIMEO */
+#define ML_MAP_WAIT_MS 1000                 /* first recvfrom on an unmapped datagram socket waits this
+                                                 long for the relay STATUS that names its stream */
 #define ML_SELECT_SLICE_MS 2                /* fake-readiness re-check cadence */
 #define ML_REAL_SLICE_MS 50                 /* longest real-select slice while fakes are also watched */
 
 #define ML_SYNTH_PORT_BASE 40000            /* getsockname() on a fake: 127.0.0.1:(40000+slot) */
 #define ML_PEER_PORT   47998                /* recvfrom() on a fake reports the peer from here */
 
+#define ML_PORT_VIDEO    47998              /* common-c pings/sends media here - the destination names */
+#define ML_PORT_CONTROL  47999              /* the stream: ping the video port -> stream 2, and so on */
+#define ML_PORT_AUDIO    48000
+
+#define ML_STREAM_RTSP     0
+#define ML_STREAM_CONTROL  1
+#define ML_STREAM_VIDEO    2
+#define ML_STREAM_AUDIO    3
+#define ML_STREAM_STATUS   4
+
 typedef struct {
     int used;
     int is_stream;                          /* 1: converted TCP-to-47989 fake (fixed stream 0) */
     int stream;                             /* fixed stream when is_stream */
+    int wire_stream;                        /* stream learned from a relay STATUS frame (0 = none) */
+    int guess_stream;                       /* stream inferred from a sendto() destination port (0 = none) */
     int rcv_ms;                             /* SO_RCVTIMEO in ms, -1 = unset */
     int nonblocking;                        /* from ioctlsocket(FIONBIO) */
 } ml_slot;
@@ -58,6 +72,7 @@ static volatile LONG g_crit_state;          /* 0 fresh, 1 initializing, 2 ready 
 
 static mtunnel *g_tunnel;
 static volatile LONG g_inited;
+static volatile LONG g_rx_count[ML_STREAM_STATUS + 1];   /* datagrams delivered per resolved stream */
 
 typedef int (WINAPI *ml_recvmsg_fn)(SOCKET, LPWSAMSG, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 typedef int (WINAPI *ml_sendmsg_fn)(SOCKET, LPWSAMSG, DWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
@@ -170,6 +185,8 @@ static SOCKET ml_slot_alloc(int is_stream, SOCKET from_real)
             sl->used = 1;
             sl->is_stream = is_stream;
             sl->stream = 0;
+            sl->wire_stream = 0;
+            sl->guess_stream = 0;
             sl->rcv_ms = -1;
             sl->nonblocking = 0;
             h = (SOCKET)(ML_FAKE_BASE + (unsigned)i);
@@ -187,13 +204,21 @@ static SOCKET ml_slot_alloc(int is_stream, SOCKET from_real)
 
 static void ml_slot_free(int idx)
 {
+    SOCKET real = INVALID_SOCKET;
     ml_lock();
     g_slots[idx].used = 0;
+    g_slots[idx].wire_stream = 0;
+    g_slots[idx].guess_stream = 0;
     if (g_map[idx].used) {
+        real = g_map[idx].real;
         g_map[idx].used = 0;
         g_map[idx].real = INVALID_SOCKET;
     }
     ml_unlock();
+    /* Close the retained real handle only now: while the slot lived, keeping it allocated stopped
+     * winsock from handing the same value to a fresh socket that ml_resolve() would then map onto
+     * this fake slot (an ABA collision that silently hijacks datagrams). */
+    if (real != INVALID_SOCKET) closesocket(real);
 }
 
 /* Resolve any handle (fake magic OR converted-real) to a live slot, or NULL for plain real. */
@@ -219,9 +244,89 @@ static ml_slot *ml_resolve(SOCKET h)
 
 static int ml_slot_index(ml_slot *sl) { return (int)(sl - g_slots); }
 
+/* Which tunnel stream does this slot ride? Priority: a fixed stream (converted RTSP TCP), then
+ * the stream learned from the relay's STATUS frames (wire truth - the relay told us which media
+ * port it bound and that port is this slot's synthetic one), then the stream guessed from a
+ * sendto()/WSASendMsg() destination port (common-c pings the video port on its video socket, the
+ * audio port on its audio socket, ENet hits the control port), and finally the thread's
+ * registered stream (the bench-harness fallback). */
 static int ml_slot_stream(ml_slot *sl)
 {
-    return sl->is_stream ? sl->stream : ml_shim_thread_stream_get();
+    if (sl->is_stream) return sl->stream;
+    if (sl->wire_stream) return sl->wire_stream;
+    if (sl->guess_stream) return sl->guess_stream;
+    return ml_shim_thread_stream_get();
+}
+
+static unsigned short ml_port_of(const struct sockaddr *name);   /* below, near connect() */
+
+/* Drain the status queue without blocking and apply every {"bound":"video","port":N} announcement:
+ * the relay just bound loopback port N for that media, and the fake slot whose synthetic port
+ * (getsockname's 40000+slot) equals N must ride that media's stream. Cheap: called before any
+ * fake recvfrom()/recv()/select() so even unregistered common-c threads see the right stream. */
+static void ml_pump_status(void)
+{
+    char buf[192];
+    int n;
+
+    if (!g_tunnel) return;
+    while ((n = mt_recv(g_tunnel, ML_STREAM_STATUS, buf, (int)sizeof buf - 1, 0)) > 0) {
+        const char *bound, *bend, *pp;
+        int port, stream;
+
+        buf[n] = 0;
+        bound = strstr(buf, "\"bound\":\"");
+        if (!bound) continue;
+        bound += 9;                         /* past "bound":" */
+        bend = strchr(bound, '"');
+        if (!bend) continue;
+        pp = strstr(buf, "\"port\":");
+        if (!pp) continue;
+        port = (int)strtol(pp + 7, NULL, 10);
+        if (port <= 0 || port > 65535) continue;
+        stream = 0;
+        if (bend - bound == 5 && memcmp(bound, "video", 5) == 0) stream = ML_STREAM_VIDEO;
+        else if (bend - bound == 5 && memcmp(bound, "audio", 5) == 0) stream = ML_STREAM_AUDIO;
+        if (!stream) continue;
+        ml_lock();
+        {
+            int i;
+            for (i = 0; i < ML_FAKE_MAX; i++) {
+                if (g_slots[i].used && !g_slots[i].is_stream &&
+                    ML_SYNTH_PORT_BASE + i == port) {
+                    g_slots[i].wire_stream = stream;   /* STATUS wins over any guess */
+#ifdef ML_DEBUG
+                    fprintf(stderr, "[shim] STATUS binds slot %d to stream %d (port %d)\n", i, stream, port);
+#endif
+                    break;
+                }
+            }
+        }
+        ml_unlock();
+    }
+}
+
+/* The destination of a datagram names its stream (47999 control, 47998 video, 48000 audio).
+ * Record that on the sending socket unless the wire already said better. */
+static void ml_note_dest(ml_slot *sl, unsigned short port)
+{
+    int stream;
+
+    switch (port) {
+    case ML_PORT_CONTROL: stream = ML_STREAM_CONTROL; break;
+    case ML_PORT_VIDEO:   stream = ML_STREAM_VIDEO;   break;
+    case ML_PORT_AUDIO:   stream = ML_STREAM_AUDIO;   break;
+    default: return;
+    }
+    ml_lock();
+    if (sl->used && !sl->is_stream && !sl->wire_stream) sl->guess_stream = stream;
+    ml_unlock();
+}
+
+unsigned long ml_shim_stream_rx_count(int stream)
+{
+    if (stream < 0 || stream > ML_STREAM_STATUS) return 0;
+    return (unsigned long)g_rx_count[stream];
 }
 
 static int ml_slot_wait_ms(ml_slot *sl)
@@ -360,9 +465,11 @@ int ml_shim_connect(SOCKET s, const struct sockaddr *name, int namelen)
         if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&type, &tlen) != 0 || type != SOCK_STREAM) {
             return connect(s, name, namelen);
         }
-        /* The RTSP leg: retire the real socket and give this exact handle value a fake stream-0 slot.
-         * common-c keeps calling with the original handle, so the map keeps it resolvable. */
-        closesocket(s);
+        /* The RTSP leg: give this exact handle value a fake stream-0 slot. common-c keeps calling
+         * with the original handle, so the map keeps it resolvable. The real socket is RETAINED
+         * (never closed while the slot lives) precisely so winsock cannot reuse its value for an
+         * unrelated socket - ml_slot_free() closes it. It was never connected, so it holds nothing
+         * but a descriptor. */
         if (ml_slot_alloc(1, s) == INVALID_SOCKET) {
             SetLastError(WSAENOBUFS);
             return SOCKET_ERROR;
@@ -391,8 +498,10 @@ int ml_shim_send(SOCKET s, const char *d, int len, int flags)
 int ml_shim_sendto(SOCKET s, const char *d, int len, int flags, const struct sockaddr *to, int tolen)
 {
     ml_slot *sl = ml_resolve(s);
-    (void)flags; (void)to; (void)tolen;     /* the relay re-homes every datagram; the destination is moot */
+    (void)flags; (void)tolen;
     if (sl) {
+        /* the relay re-homes every datagram; the destination only matters to name the stream */
+        ml_note_dest(sl, ml_port_of(to));
 #ifdef ML_DEBUG
         fprintf(stderr, "[shim] sendto slot %d th %lu stream %d len %d\n",
                 ml_slot_index(sl), GetCurrentThreadId(), ml_slot_stream(sl), len);
@@ -413,6 +522,18 @@ int ml_shim_recvfrom(SOCKET s, char *d, int len, int flags, struct sockaddr *fro
     (void)flags;
     if (sl) {
         if (!g_tunnel) { SetLastError(WSAENOTCONN); return SOCKET_ERROR; }
+        ml_pump_status();                   /* map this slot first if a relay STATUS names its port */
+        if (!sl->is_stream && !sl->wire_stream && !sl->guess_stream && ml_shim_thread_stream_get() == 0) {
+            /* Nothing has named this socket's stream yet (a common-c thread that neither registered
+             * nor sent first). Give the relay's STATUS frame a moment to arrive before falling
+             * back, so a SETUP whose answer races our first recvfrom still maps correctly. */
+            unsigned long long start = GetTickCount64();
+            while (!sl->wire_stream && !sl->guess_stream &&
+                   GetTickCount64() - start < ML_MAP_WAIT_MS && mt_alive(g_tunnel)) {
+                Sleep(2);
+                ml_pump_status();
+            }
+        }
 #ifdef ML_DEBUG
         fprintf(stderr, "[shim] recvfrom slot %d th %lu stream %d wait %d\n",
                 ml_slot_index(sl), GetCurrentThreadId(), ml_slot_stream(sl), ml_slot_wait_ms(sl));
@@ -422,6 +543,7 @@ int ml_shim_recvfrom(SOCKET s, char *d, int len, int flags, struct sockaddr *fro
         fprintf(stderr, "[shim] recvfrom slot %d -> n=%d\n", ml_slot_index(sl), n);
 #endif
         if (n > 0) {
+            InterlockedIncrement(&g_rx_count[ml_slot_stream(sl)]);
             if (from && fromlen) ml_fill_in4(from, fromlen, ML_PEER_PORT);
             return n;
         }
@@ -439,8 +561,12 @@ int ml_shim_recv(SOCKET s, char *d, int len, int flags)
     (void)flags;
     if (sl) {
         if (!g_tunnel) { SetLastError(WSAENOTCONN); return SOCKET_ERROR; }
+        ml_pump_status();                   /* a cheap non-blocking status drain */
         n = mt_recv(g_tunnel, ml_slot_stream(sl), d, len, ml_slot_wait_ms(sl));
-        if (n > 0) return n;
+        if (n > 0) {
+            InterlockedIncrement(&g_rx_count[ml_slot_stream(sl)]);
+            return n;
+        }
         if (n == 0) { SetLastError(WSAETIMEDOUT); return 0; }
         SetLastError(WSAECONNRESET);
         return SOCKET_ERROR;
@@ -526,6 +652,8 @@ int ml_shim_select(int nfds, fd_set *readSet, fd_set *writeSet, fd_set *exceptSe
     for (;;) {
         int fake_ready = 0, total = 0;
         char rd[sizeof fakes / sizeof fakes[0]];
+
+        ml_pump_status();                   /* cheap: keeps slot->stream mappings fresh while polling */
 
         /* Compute fake readiness first (readable when the stream has a frame queued; a fake is
          * always writable) WITHOUT touching the caller's sets - the real select must never see
@@ -626,6 +754,8 @@ int ml_shim_WSASendMsg(SOCKET s, LPWSAMSG lpMsg, unsigned long dwFlags, LPDWORD 
         DWORD total = 0;
         DWORD i;
         if (!g_tunnel) { SetLastError(WSAENETDOWN); return SOCKET_ERROR; }
+        /* ENet sends with the peer address in msg.name - same destination mapping as sendto() */
+        if (lpMsg->name) ml_note_dest(sl, ml_port_of(lpMsg->name));
         for (i = 0; i < lpMsg->dwBufferCount && total < sizeof flat; i++) {
             DWORD n = lpMsg->lpBuffers[i].len;
             if (total + n > sizeof flat) n = (DWORD)sizeof flat - total;
@@ -654,9 +784,11 @@ int ml_shim_WSARecvMsg(SOCKET s, LPWSAMSG lpMsg, LPDWORD lpNumberOfBytesRecvd,
         int n, off = 0;
         DWORD i;
         if (!g_tunnel) { SetLastError(WSAECONNRESET); return SOCKET_ERROR; }
+        ml_pump_status();
         n = mt_recv(g_tunnel, ml_slot_stream(sl), flat, sizeof flat, ml_slot_wait_ms(sl));
         if (n == 0) { SetLastError(sl->nonblocking ? WSAEWOULDBLOCK : WSAETIMEDOUT); return SOCKET_ERROR; }
         if (n < 0) { SetLastError(WSAECONNRESET); return SOCKET_ERROR; }
+        InterlockedIncrement(&g_rx_count[ml_slot_stream(sl)]);
         for (i = 0; i < lpMsg->dwBufferCount && off < n; i++) {
             DWORD space = lpMsg->lpBuffers[i].len;
             DWORD take = ((DWORD)n - (DWORD)off) < space ? (DWORD)n - (DWORD)off : space;
