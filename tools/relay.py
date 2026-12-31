@@ -13,6 +13,7 @@ mTLS) is not our business: the app dials it direct.
 import argparse
 import asyncio
 import re
+import socket
 import struct
 import sys
 
@@ -25,6 +26,70 @@ MEDIA_SEND_PORT = {ST_VIDEO: 47998, ST_AUDIO: 48000}          # Sunshine receive
 
 def frame(stream: int, payload: bytes) -> bytes:
     return struct.pack(">BH", stream, len(payload)) + payload
+
+
+_qos_dll = None
+
+
+def load_qos():
+    """qosmark.dll: qWAVE + legacy SIO_SET_QOS, the two mechanisms modern Windows actually
+    honours for DSCP marking (IP_TOS is a silent no-op since Vista)."""
+    global _qos_dll
+    if _qos_dll is None:
+        import ctypes
+        import os
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))    # .../tools, relay.py sits here
+            dll = ctypes.WinDLL(os.path.join(here, "relay", "qosmark.dll"))  # the DLL sits in tools/relay
+            # Default ctypes marshalling passes the SOCKET as 32-bit int and leaves the upper
+            # half of the register garbage -> WSAEINVAL. Declare the real signatures.
+            dll.qos_init.restype = ctypes.c_int
+            dll.qos_mark_qwave.restype = ctypes.c_int
+            dll.qos_mark_qwave.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                           ctypes.c_uint16, ctypes.c_uint32]
+            _qos_dll = dll if dll.qos_init() else False
+        except OSError:
+            _qos_dll = False
+    return _qos_dll
+
+
+def default_src(dst_ip):
+    """Source address the route to Sunshine uses - the bind Moonlight's sockets implicitly have.
+    Historically our 0.0.0.0-bound reply path drew no answers while Moonlight's 10.10.10.10-bound
+    ones did (tcp_dump_2 era), so we replicate it explicitly instead of gambling on ephemerals."""
+    p = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        p.connect((dst_ip, 1))
+        return p.getsockname()[0]
+    except OSError:
+        return "0.0.0.0"
+    finally:
+        p.close()
+
+
+def qos_socket(bind_addr, dst=None, mark=True):
+    """UDP socket marked exactly like Moonlight PC on the wire (tos 0xe1 up, observed; its
+    responses arrive 0xb9). Dozer's container path answers Moonlight's marked control
+    datagrams and stayed deaf to byte-identical unmarked ones (tcp_dump_2/4/5/connect).
+    mark=False leaves the byte 0x00 on purpose - Moonlight PC marks only its ENet control
+    socket (enet/win32.c), so media pings ride unmarked too."""
+    if bind_addr[0] == "0.0.0.0" and dst:
+        bind_addr = (default_src(dst[0]), bind_addr[1])   # pin the Moonlight-PC source address
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(bind_addr)
+    if dst and mark:
+        # qWAVE wants the destination as ITS argument, on an UNCONNECTED socket (measured:
+        # flow accepted unconnected, WSAEINVAL after connect() - qostest.py). Moonlight's fork
+        # likewise sends unconnected via WSASendMsg; its connect() dance is only for v4-in-v6.
+        dll = load_qos()
+        if dll:
+            ip_int = struct.unpack("!I", socket.inet_aton(dst[0]))[0]
+            keep = s.fileno()                       # transport adopts the handle; fileno must live
+            rq = dll.qos_mark_qwave(keep, ip_int, dst[1], 5)   # QOSTrafficTypeControl (qos2.h enum)
+            print("[qos] %s:%d qwave flow=%d" % (dst[0], dst[1], rq))
+        else:
+            print("[qos] qosmark.dll unavailable - sockets leave UNMARKED")
+    return s
 
 
 class Tunnel:
@@ -130,7 +195,7 @@ class Tunnel:
         loop = asyncio.get_event_loop()
         try:
             transport, proto = await loop.create_datagram_endpoint(
-                lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, port))
+                lambda: _UDPToTunnel(self, stream), sock=qos_socket((self.catch_ip, port)))
         except OSError as e:                        # another stream holds this port (new Sunshine
             print("[media] cannot catch %s on %s:%d: %r" % (MEDIA[stream], self.catch_ip, port, e))
             return
@@ -145,7 +210,8 @@ class Tunnel:
         if stream not in self.udp_out:
             loop = asyncio.get_event_loop()
             transport, proto = await loop.create_datagram_endpoint(
-                lambda: _UDPToTunnel(self, stream), local_addr=(self.catch_ip, 0))
+                lambda: _UDPToTunnel(self, stream),
+                sock=qos_socket((self.catch_ip, 0), (self.sunshine, MEDIA_SEND_PORT[stream]), mark=False))
             self.udp_out[stream] = (transport, proto)
             print("[media] ping face for %s on %s:%d -> %s:%d" % (
                 MEDIA[stream], self.catch_ip, transport.get_extra_info("sockname")[1],
@@ -157,7 +223,8 @@ class Tunnel:
         loop = asyncio.get_event_loop()
         if self.control_sock is None:
             transport, proto = await loop.create_datagram_endpoint(
-                lambda: _ControlFace(self), local_addr=(self.catch_ip, 0))
+                lambda: _ControlFace(self),
+                sock=qos_socket((self.catch_ip, 0), (self.sunshine, 47999)))
             self.control_sock = (transport, proto)
             print("[control] face open: %s -> %s:47999" % (
                 transport.get_extra_info("sockname"), self.sunshine))
