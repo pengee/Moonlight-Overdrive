@@ -1103,6 +1103,7 @@ int main(int argc, char **argv)
     char *certPem = NULL, *keyPem = NULL, *serverPem = NULL;
     char *pin = NULL, pinEnv[16];
     int pinOwned = 1, pairRc;
+    int appid = -1, alreadyPaired = 0, appLaunched = 0;
     SERVER_INFORMATION serverInfo;
     STREAM_CONFIGURATION streamConfig;
     DECODER_RENDERER_CALLBACKS dr;
@@ -1159,11 +1160,37 @@ int main(int argc, char **argv)
 
     LiSetLoggingCallback(log_line);
 
-    /* A FRESH PIN every run - every run is a new getservercert+PIN cycle, so a half-finished
-     * pairing from a previous run on Sunshine is superseded by the new salt/clientcert.
-     * MO_BENCH_PIN (4-10 chars) exists only for the deterministic offline mock test: the mock
-     * derives aesKey=SHA256(salt||pin)[:16] and must know the PIN to answer the challenges. */
-    {
+    /* ---------- PAIRED-STATE REUSE (skip the PIN when Sunshine still trusts us) ----------
+     * Sunshine gates the whole HTTPS surface behind the client cert itself: the TLS verify
+     * callback checks the peer against a chain built ONLY from paired clients (nvhttp.cpp at
+     * 86188d47: the add_cert queue + cert_chain.verify). So an /applist that comes back over
+     * pinned TLS IS the pairing proof - no handshake, no PIN UI, nothing for a human to click.
+     * What pairing actually produced for us was (a) Sunshine trusting bench-cert.pem and
+     * (b) the host's cert PEM. Sunshine's host cert lives in its state dir and only changes on
+     * re-pair/reset, so cache it next to our identity files and reuse it; a TLS/applist failure
+     * (host reset, cert rotated) transparently falls through to the PIN path below.
+     * MO_BENCH_REPAIR=1 forces the PIN path (e.g. after moving to a different host). */
+    if (!pairOnly && !getenv("MO_BENCH_REPAIR")) {
+        char pinPath[MAX_PATH];
+        exe_relative(pinPath, sizeof pinPath, "server-pinned.pem");
+        serverPem = pem_repair(bench_read_file(pinPath));
+        if (serverPem) {
+            appid = find_appid(addr, serverPem, certPem, keyPem, appName);
+            if (appid >= 0) {
+                alreadyPaired = 1;
+                printf("[bench] already paired - reused cert + pinned host cert, NO PIN this round\n");
+            } else {
+                printf("[bench] pinned host cert rejected/reset upstream - falling back to PIN pairing\n");
+                free(serverPem); serverPem = NULL;
+            }
+        }
+    }
+
+    if (!alreadyPaired) {
+        /* A FRESH PIN every run - every run is a new getservercert+PIN cycle, so a half-finished
+         * pairing from a previous run on Sunshine is superseded by the new salt/clientcert.
+         * MO_BENCH_PIN (4-10 chars) exists only for the deterministic offline mock test: the mock
+         * derives aesKey=SHA256(salt||pin)[:16] and must know the PIN to answer the challenges. */
         const char *envPin = getenv("MO_BENCH_PIN");
         if (envPin && strlen(envPin) >= 4 && strlen(envPin) <= 10) {
             strncpy(pinEnv, envPin, sizeof pinEnv - 1);
@@ -1173,43 +1200,57 @@ int main(int argc, char **argv)
         } else {
             pin = LiGeneratePairingPin();
         }
-    }
-    if (!pin) { fprintf(stderr, "[bench] PIN generation failed\n"); goto out; }
-    printf("\n");
-    printf("***********************************************************************\n");
-    printf("***   PAIRING PIN: %s   - type it in the Sunshine UI and accept   ***\n", pin);
-    printf("***********************************************************************\n");
-    fflush(stdout);
-
-    /* one synchronous handshake: it blocks wherever it must (getservercert on the PIN UI) and
-     * returns only when the sequence is COMPLETE or DEAD. The verdict below belongs to the
-     * WHOLE handshake, never a mid-flight snapshot of it. */
-    pairRc = do_pair(addr, certPem, keyPem, pin, &serverPem);
-    if (pinOwned) LiFreePairingPin(pin);
-    fflush(stdout);                                  /* stdout strictly before stderr: no skew */
-    if (pairRc != 0) {
-        if (pairRc == -2)
-            fprintf(stderr, "[bench] pairing FAILED mid-handshake AFTER the host certificate "
-                            "(the failing leg is named above). A rerun starts a fresh "
-                            "getservercert+PIN cycle that replaces Sunshine's stale state.\n");
-        else
-            fprintf(stderr, "[bench] pairing state: NOT PAIRED - aborting\n");
-        goto out;
-    }
-
-    if (pairOnly) {
-        printf("[bench] --pair-only: pairing verified end to end - stopping before launch\n");
+        if (!pin) { fprintf(stderr, "[bench] PIN generation failed\n"); goto out; }
+        printf("\n");
+        printf("***********************************************************************\n");
+        printf("***   PAIRING PIN: %s   - type it in the Sunshine UI and accept   ***\n", pin);
+        printf("***********************************************************************\n");
         fflush(stdout);
-        rc = 0;
-        goto out;
+
+        /* one synchronous handshake: it blocks wherever it must (getservercert on the PIN UI) and
+         * returns only when the sequence is COMPLETE or DEAD. The verdict below belongs to the
+         * WHOLE handshake, never a mid-flight snapshot of it. */
+        pairRc = do_pair(addr, certPem, keyPem, pin, &serverPem);
+        if (pinOwned) LiFreePairingPin(pin);
+        fflush(stdout);                              /* stdout strictly before stderr: no skew */
+        if (pairRc != 0) {
+            if (pairRc == -2)
+                fprintf(stderr, "[bench] pairing FAILED mid-handshake AFTER the host certificate "
+                                "(the failing leg is named above). A rerun starts a fresh "
+                                "getservercert+PIN cycle that replaces Sunshine's stale state.\n");
+            else
+                fprintf(stderr, "[bench] pairing state: NOT PAIRED - aborting\n");
+            goto out;
+        }
+
+        if (pairOnly) {
+            printf("[bench] --pair-only: pairing verified end to end - stopping before launch\n");
+            fflush(stdout);
+            rc = 0;
+            goto out;
+        }
+
+        appid = find_appid(addr, serverPem, certPem, keyPem, appName);
+        if (appid < 0) goto out;
+
+        /* remember the host cert for the next run's PIN-less fast path (gitignored file next
+         * to the identity pair; Sunshine rotates it only on cert reset/re-pair) */
+        {
+            char pinPath[MAX_PATH];
+            FILE *pf;
+            exe_relative(pinPath, sizeof pinPath, "server-pinned.pem");
+            pf = fopen(pinPath, "wb");
+            if (pf) {
+                fwrite(serverPem, 1, strlen(serverPem), pf);
+                fclose(pf);
+                printf("[bench] host cert cached (server-pinned.pem) - next runs skip the PIN\n");
+            }
+        }
     }
 
-    {
-        int appid = find_appid(addr, serverPem, certPem, keyPem, appName);
-        if (appid < 0) goto out;
-        if (do_launch(addr, serverPem, certPem, keyPem, appid, rtspUrl, sizeof rtspUrl, rikey, &rikeyid) != 0)
-            goto out;
-    }
+    if (do_launch(addr, serverPem, certPem, keyPem, appid, rtspUrl, sizeof rtspUrl, rikey, &rikeyid) != 0)
+        goto out;
+    appLaunched = 1;
 
     LiInitializeServerInformation(&serverInfo);
     serverInfo.address = addr;
@@ -1271,6 +1312,21 @@ int main(int argc, char **argv)
         Sleep(500);
     }
     LiStopConnection();
+
+    /* Moonlight parity: a client that LAUNCHED the app is the one that stops it. Sunshine's
+     * /cancel (nvhttp.cpp at 86188d47) = terminate_sessions + proc::terminate - without it the
+     * launched app outlives the session (what made the next round's /launch answer
+     * "An app is already running"). Only sent when WE launched, never after a refusal - it must
+     * not touch a stream somebody else owns. */
+    if (appLaunched) {
+        char cq[256], *cb = NULL;
+        q_begin(cq, sizeof cq, "/cancel");
+        if (http_get_tls(addr, HTTPS_PORT, cq, serverPem, certPem, keyPem, &cb) == 0)
+            printf("[bench] /cancel sent - host app stopped\n");
+        else
+            printf("[bench] /cancel failed (host app may still be running)\n");
+        free(cb);
+    }
 
     printf("\n================= BENCH RESULT =================\n");
     printf("BENCH RESULT: received %lu video datagrams via stream 2\n", ml_shim_stream_rx_count(2));
