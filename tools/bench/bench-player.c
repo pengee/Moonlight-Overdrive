@@ -968,12 +968,16 @@ static int find_appid(const char *addr, const char *serverPem, const char *certP
         char *end = strstr(p, "</AppTitle>");
         int idv;
         if (!end) break;
-        *end = 0;
-        idv = 0;
         {
+            /* Search <ID> BEFORE killing the string at `end`: "*end = 0" then strstr(end,...)
+             * searched an empty string, so every id parsed as 0 -> /launch?appid=0 launched a
+             * phantom app whose process exited at once -> Sunshine's broadcast loop
+             * (stream.cpp:1129, build 86188d47) saw proc not running + peer connected and sent
+             * IDX_TERMINATION 0x80030023 right after the control stream came up. */
             char *id = strstr(end, "<ID>");
-            if (id) idv = atoi(id + 4);
+            idv = id ? atoi(id + 4) : 0;
         }
+        *end = 0;
         printf("[bench] applist: \"%s\" id=%d\n", p + 10, idv);
         if (appid < 0 && firstId < 0) { firstId = idv; strncpy(firstName, p + 10, sizeof firstName - 1); }
         if (strcmp(p + 10, appName) == 0) { appid = idv; break; }

@@ -12,10 +12,21 @@ mTLS) is not our business: the app dials it direct.
 """
 import argparse
 import asyncio
+import os
 import re
 import socket
 import struct
 import sys
+
+# The debug prints below carry decrypted-but-still-binary RTSP fragments. Under a redirected
+# stdout (elevated run -> file) Python picks the ANSI codepage (cp1252) and dies on \ufffd;
+# Git Bash's console is UTF-8, which is why this never bit until elevated runs. Force UTF-8
+# with replacement so a print can never take the tunnel down.
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
 
 ST_RTSP, ST_CONTROL, ST_VIDEO, ST_AUDIO, ST_STATUS = 0, 1, 2, 3, 4
 MEDIA = {ST_VIDEO: "video", ST_AUDIO: "audio"}
@@ -90,6 +101,72 @@ def qos_socket(bind_addr, dst=None, mark=True):
         else:
             print("[qos] qosmark.dll unavailable - sockets leave UNMARKED")
     return s
+
+
+# ---- rawtos: the 0xE1 control sender ----------------------------------------------------------
+# Dozer's 47999 path passes ONLY tos 0xE1 (DSCP 56 + ECN ECT(1)) - two -v captures proved our
+# 0x00/0xE0 datagrams arrive on br0 and die silently while Moonlight PC's 0xE1 flow answers both
+# ways. Windows stamps ECT(1) via the per-datagram ECN cmsg, which this machine refuses (WSAEINVAL,
+# elevation included) to every process except Moonlight's own signed context - every replication
+# failed (AF_INET/v6-mapped, connected/unconnected, qwave flow, IP_ECN sockopt, manifest, admin).
+# The remaining honest route: write the IP header ourselves. SOCK_RAW + IP_HDRINCL needs elevation;
+# without it we fall back to the old marked path and say so loudly. Source ip:port in the header is
+# the real control socket's, so replies still demux onto it and ENet sees one stable 4-tuple.
+_rawtos = None            # None = untried, False = unavailable, else the raw socket
+
+
+def rawtos_open():
+    """Create the raw socket once. Returns None when unprivileged (non-elevated)."""
+    global _rawtos
+    if _rawtos is None:
+        if os.environ.get("RELAY_RAW_TOS", "1") == "0":
+            _rawtos = False
+            print("[rawtos] disabled by RELAY_RAW_TOS=0", flush=True)
+            return None
+        try:
+            rs = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+            rs.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+            _rawtos = rs
+            print("[rawtos] raw IP_HDRINCL socket up - control datagrams leave with tos 0xE1", flush=True)
+        except OSError as e:
+            _rawtos = False
+            print("[rawtos] UNAVAILABLE (%r) - control rides unmarked; run the relay elevated" % e, flush=True)
+    return _rawtos or None
+
+
+def _ip_csum(hdr):
+    if len(hdr) & 1:
+        hdr += b"\x00"
+    s = sum(struct.unpack(">%dH" % (len(hdr) // 2), hdr))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return (~s) & 0xFFFF
+
+
+_raw_id = [0x3141]
+
+
+def _global_raw_off():
+    global _rawtos
+    _rawtos = False
+
+
+def rawtos_send(rs, tos, saddr, sport, daddr, dport, payload):
+    """Byte-faithful to Moonlight PC's observed In headers (ttl 128, no flags, real UDP
+    checksum): Dozer's gate keys on 0xE1, nothing else should distinguish our packet.
+    NOTE: the caller ALSO sends from the real UDP socket - that egress opens the Windows
+    firewall state that lets Sunshine's reply back in; raw sends alone open nothing."""
+    ident = _raw_id[0]
+    _raw_id[0] = (ident + 1) & 0xFFFF
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, tos, 28 + len(payload), ident, 0,
+                     128, 17, 0, socket.inet_aton(saddr), socket.inet_aton(daddr))
+    ip = ip[:10] + struct.pack("!H", _ip_csum(ip)) + ip[12:]
+    udp = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0)
+    pseudo = struct.pack("!4s4sBBH", socket.inet_aton(saddr), socket.inet_aton(daddr), 0, 17,
+                         8 + len(payload))
+    csum = _ip_csum(pseudo + udp + payload) or 0xFFFF    # zero field means "no checksum" - never that
+    udp = udp[:6] + struct.pack("!H", csum)
+    rs.sendto(ip + udp + payload, (daddr, dport))
 
 
 class Tunnel:
@@ -219,6 +296,46 @@ class Tunnel:
         self.udp_out[stream][0].sendto(payload, (self.sunshine, MEDIA_SEND_PORT[stream]))
 
     # ---- control: frames <-> loopback ENet (Sunshine accepts any source; clientrandom binds it) ----
+    def _probe_connect_variants(self, connect):
+        """Diagnostic (RELAY_CONNECT_PROBE=1): fire MISMATCHED copies of our live CONNECT from three
+        socket faces. A mismatched connect_data can't claim the session slot, but if the datagram
+        reaches Sunshine's ENet host, iterate() logs 'Rejected connection' (warning) and calls
+        enet_peer_disconnect_now() - which sends an ENet DISCONNECT back to our source port.
+        Any reply = this face's packets reach the server; silence = dropped before the socket."""
+        import select, threading, time
+
+        def fire():
+            socks = {}
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.bind(("0.0.0.0", 0))
+                socks["plain-any"] = s
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.bind((default_src(self.sunshine), 0))
+                socks["pinned"] = s
+                socks["marked"] = qos_socket(("0.0.0.0", 0), (self.sunshine, 47999))
+            except OSError as e:
+                print("[probe] socket setup failed: %r" % e, flush=True)
+                return
+            bad = bytearray(connect)
+            bad[51] ^= 0x5A                       # flip connect_data u32 -> guaranteed session mismatch
+            t_end, rnd = time.time() + 6.0, 0
+            while time.time() < t_end:
+                rnd += 1
+                for sk in socks.values():
+                    sk.sendto(bytes(bad), (self.sunshine, 47999))
+                for name, sk in socks.items():
+                    r, _, _ = select.select([sk], [], [], 0.25)
+                    if r:
+                        data, addr = sk.recvfrom(2048)
+                        print("[probe] %s round %d REPLY %d bytes from %s: %s"
+                              % (name, rnd, len(data), addr[0], data[:16].hex()), flush=True)
+                time.sleep(0.5)
+            for sk in socks.values():
+                sk.close()
+
+        threading.Thread(target=fire, daemon=True).start()
+
     async def control_out(self, payload):
         loop = asyncio.get_event_loop()
         if self.control_sock is None:
@@ -231,7 +348,30 @@ class Tunnel:
         self.control_n_out = getattr(self, "control_n_out", 0) + 1
         if self.control_n_out <= 3:
             print("[control] unit->sunshine #%d %d bytes" % (self.control_n_out, len(payload)))
+        # DUAL send, always from the real socket: (1) the marked sendto - plain path AND the
+        # thing that opens Windows-firewall state so the reply is allowed back to our port;
+        # (2) the rawtos rewrite - only a raw socket can carry ECT(1)=0xE1, which Dozer's
+        # 47999 path requires. ENet dedupes duplicate CONNECTs by connectID, and the 0xE0
+        # copy is dropped by Dozer's gate anyway.
+        rs = rawtos_open()
+        if rs is not None:
+            saddr, sport = self.control_sock[0].get_extra_info("sockname")
+            try:
+                rawtos_send(rs, 0xE1, saddr, sport, self.sunshine, 47999, payload)
+            except Exception as e:      # any raw-path defect must never take the control leg down
+                print("[rawtos] send failed %r - marked sendto only" % e, flush=True)
+                _global_raw_off()
         self.control_sock[1].transport.sendto(payload, (self.sunshine, 47999))
+        if (os.environ.get("RELAY_CTRLHEX_FILE") and self.control_n_out == 1
+                and len(payload) == 52 and payload[4] == 0x82):
+            try:
+                with open(os.environ["RELAY_CTRLHEX_FILE"], "w") as fh:
+                    fh.write(payload.hex())
+            except OSError:
+                pass
+            if os.environ.get("RELAY_CONNECT_PROBE"):
+                print("[probe] live CONNECT captured - firing variants", flush=True)
+                self._probe_connect_variants(payload)
 
     def control_back(self, payload):
         self.control_n_in = getattr(self, "control_n_in", 0) + 1

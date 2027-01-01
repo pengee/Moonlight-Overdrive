@@ -101,6 +101,89 @@ __declspec(dllexport) int qos_disconnect(unsigned long long sock, int family)
     return connect((SOCKET)sock, (SOCKADDR *)&empty, sizeof empty) == 0 ? 1 : -(int)WSAGetLastError();
 }
 
+/* Moonlight PC's exact send: the vendored fork appends a per-datagram IP_ECN cmsg
+ * (enet/win32.c, "*ECT(1) (L4S)" value 0x01) on top of the qWAVE TT=Control flow.
+ * qWAVE alone emits 0xE0; WITH this cmsg Windows stamps 0xE1 - the byte on Moonlight's
+ * wire. Combine with qos_mark_qwave(...) on the same socket for the full recipe. */
+__declspec(dllexport) int qos_send_ecn(unsigned long long sock, const char *data, int len,
+                                       unsigned long ip_be, unsigned short port)
+{
+    struct sockaddr_in dst;
+    WSABUF buf;
+    /* WSACMSGHDR is {ULONG len; INT level; INT type;} + 4-byte-aligned data, so one
+     * INT payload == exactly 16 bytes. zig's mingw headers carry no WSA_CMSG_* macros -
+     * layout hand-packed, byte-identical to what the macros would emit. */
+    unsigned char ctrl[16];
+    WSAMSG msg;
+    DWORD sent = 0;
+
+    memset(&dst, 0, sizeof dst);
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = ip_be;
+    dst.sin_port = htons(port);
+
+    memset(ctrl, 0, sizeof ctrl);
+    *(ULONG *)(ctrl + 0) = 16;                          /* cmsg_len */
+    *(INT *)(ctrl + 4) = IPPROTO_IP;                    /* cmsg_level */
+    *(INT *)(ctrl + 8) = IP_ECN;                        /* cmsg_type (ws2ipdef.h: 50) */
+    *(INT *)(ctrl + 12) = 0x01;                         /* ECT(1) (L4S) - fork's exact value */
+
+    buf.buf = (CHAR *)data;
+    buf.len = (ULONG)len;
+    memset(&msg, 0, sizeof msg);
+    msg.name = (SOCKADDR *)&dst;
+    msg.namelen = sizeof dst;
+    msg.lpBuffers = &buf;
+    msg.dwBufferCount = 1;
+    msg.Control.buf = (CHAR *)ctrl;
+    msg.Control.len = sizeof ctrl;
+
+    if (WSASendMsg((SOCKET)sock, &msg, 0, &sent, NULL, NULL) == SOCKET_ERROR)
+        return -(int)WSAGetLastError();
+    return (int)sent;
+}
+
+/* Same cmsg over the fork's ACTUAL socket flavor: AF_INET6 dual-stack, v4-mapped destination,
+ * cmsg level IPPROTO_IPV6 / type IPV6_ECN. (Measured: the AF_INET flavor above answers
+ * WSAEINVAL -10022; Moonlight PC's sockets are the dual-stack kind - enet/win32.c builds
+ * ::ffff:a.b.c.d targets and its comment ties the connect-dance to exactly that.) */
+__declspec(dllexport) int qos_send_ecn6(unsigned long long sock, const char *data, int len,
+                                        unsigned long ip_be, unsigned short port)
+{
+    struct sockaddr_in6 dst;
+    unsigned char *b = (unsigned char *)&dst.sin6_addr;
+    WSABUF buf;
+    unsigned char ctrl[16];
+    WSAMSG msg;
+    DWORD sent = 0;
+
+    memset(&dst, 0, sizeof dst);
+    dst.sin6_family = AF_INET6;
+    b[10] = 0xff; b[11] = 0xff;
+    memcpy(b + 12, &ip_be, 4);
+    dst.sin6_port = htons(port);
+
+    memset(ctrl, 0, sizeof ctrl);
+    *(ULONG *)(ctrl + 0) = 16;
+    *(INT *)(ctrl + 4) = IPPROTO_IPV6;                  /* level 41 */
+    *(INT *)(ctrl + 8) = IPV6_ECN;                      /* type 50 (ws2ipdef.h) */
+    *(INT *)(ctrl + 12) = 0x01;                         /* ECT(1) (L4S) */
+
+    buf.buf = (CHAR *)data;
+    buf.len = (ULONG)len;
+    memset(&msg, 0, sizeof msg);
+    msg.name = (SOCKADDR *)&dst;
+    msg.namelen = sizeof dst;
+    msg.lpBuffers = &buf;
+    msg.dwBufferCount = 1;
+    msg.Control.buf = (CHAR *)ctrl;
+    msg.Control.len = sizeof ctrl;
+
+    if (WSASendMsg((SOCKET)sock, &msg, 0, &sent, NULL, NULL) == SOCKET_ERROR)
+        return -(int)WSAGetLastError();
+    return (int)sent;
+}
+
 /* ---- legacy WSAQOS: writes the exact TOS byte we saw on Moonlight's wire (0xE1) ---- */
 /* Exact winsock2.h QOS layout, packed(1) as the SDK declares it - one stray field and
  * WSAIoctl answers WSAEFAULT (learned the hard way). */
