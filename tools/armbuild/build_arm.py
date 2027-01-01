@@ -13,6 +13,7 @@ only door to the DLLs, and ws2_rebind.h gives the mingw-world the same macro ce.
 Every name is verified against the captured RAMIMAGE export tables before anything compiles.
 """
 import os
+import re
 import subprocess
 import sys
 
@@ -107,11 +108,50 @@ def m1():
     print("[arm] M1 EXE: %s (gate passed)" % exe)
 
 
+def package():
+    """the app folder as it sits on the unit (the PSXensus recipe): exe + icons + ManifestFile.ini"""
+    import glob
+    import shutil
+    import manifest
+    conf = manifest.read_conf(os.path.join(ROOT, "app.conf"))
+    exe = os.path.join(OUT, "Moonshine.exe")
+    if not os.path.isfile(exe):
+        verify_exports()
+        m1()
+    pkg = os.path.join(OUT, "pkg")
+    shutil.rmtree(pkg, ignore_errors=True)
+    os.makedirs(pkg)
+    for f in glob.glob(os.path.join(ROOT, "assets", "*.png")) + [exe]:
+        shutil.copy(f, pkg)
+    manifest.write_manifest(conf, os.path.join(pkg, "ManifestFile.ini"))
+    print("[arm] package folder %s (%d kB)" % (pkg, sum(os.path.getsize(os.path.join(r, f))
+                                                        for r, _, fs in os.walk(pkg) for f in fs) // 1024))
+    return pkg, conf
+
+
+def car(letters):
+    """the stick file: a deployment VBF carrying the package (new letters for every build)"""
+    import shutil
+    pkg, conf = package()
+    lzss = os.path.join(OUT, "lzss.exe" if os.name == "nt" else "lzss")
+    subprocess.check_call(toolchain.zig("cc") + ["-O2", "-w", "-o", lzss, os.path.join(ROOT, "tools", "lzss.c")])
+    out = os.path.join(OUT, "car")
+    shutil.rmtree(out, ignore_errors=True)
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "tools", "deploy-vbf.py"), "pack", pkg, out,
+                           "--lzss", lzss, "--sw-version", letters, "--app-version", conf["VersionName"]])
+    for f in os.listdir(out):
+        print("[arm] VBF: %s" % os.path.join(out, f))
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "m1"
     os.makedirs(OUT, exist_ok=True)
     if mode == "m1":
         verify_exports()
         m1()
+    elif mode == "package":
+        package()
+    elif mode == "car" and len(sys.argv) == 3 and re.fullmatch(r"[A-Z]{2}", sys.argv[2]):
+        car(sys.argv[2])
     else:
-        sys.exit("unknown mode: %s (m1)" % mode)
+        sys.exit("usage: build_arm.py [m1 | package | car AA]")
