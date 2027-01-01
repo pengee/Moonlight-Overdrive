@@ -8,8 +8,13 @@
 #include <stdio.h>
 
 #ifdef _WIN32
+#ifdef ML_ARM
+#include "wsce.h"               /* head unit build: hand-written winsock subset (armbuild);
+                                 * every macro below it is winsock1-compatible as spelled */
+#else
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#endif
 typedef HANDLE mt_thr;
 typedef CRITICAL_SECTION mt_lock;
 #define mt_lock_init(l) InitializeCriticalSection(l)
@@ -126,14 +131,26 @@ mtunnel *mt_open(const char *host, int port, char *err, int errlen)
   memset(&a, 0, sizeof a);
   a.sin_family = AF_INET;
   a.sin_port = htons((unsigned short)port);
+#ifdef ML_ARM
+  /* the unit's ws2 predates inet_pton/InetPtonA; inet_addr covers the dotted IPv4 the config
+   * file carries (a literal host name was never on the table) */
+  {
+    unsigned long ad = inet_addr(host);
+    a.sin_addr.s_addr = ad;
+    if (ad == (unsigned long)0xFFFFFFFFu) {
+#else
 #ifdef _WIN32
   if (InetPtonA(AF_INET, host, &a.sin_addr) != 1) {
 #else
   if (inet_pton(AF_INET, host, &a.sin_addr) != 1) {
 #endif
+#endif
     snprintf(err, errlen, "host must be a dotted IPv4 address (got %s)", host);
     return 0;
   }
+#ifdef ML_ARM
+  }
+#endif
   mtunnel *t = (mtunnel *)calloc(1, sizeof *t);
   if (!t) { snprintf(err, errlen, "out of memory"); return 0; }
   t->fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);

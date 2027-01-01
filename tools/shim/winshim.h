@@ -28,9 +28,14 @@
 #ifndef ML_WINSHIM_H
 #define ML_WINSHIM_H
 
+#ifdef ML_ARM
+#include "wsce.h"               /* head unit: hand-written winsock subset (zig mingw has no arm32
+                                 * headers; every name here is a verified ws2.dll/coredll export) */
+#else
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>            /* WSAID_WSARECVMSG (the same include enet/win32.c uses) */
+#endif
 #include "mltunnel.h"
 
 #ifdef __cplusplus

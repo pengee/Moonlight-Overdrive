@@ -27,6 +27,11 @@
 #undef WSAIoctl
 #undef WSASendMsg
 #undef WSARecvMsg
+#ifdef ML_ARM
+#include "ws2_rebind.h"   /* unit build: with winshim.h's rebinds gone, the "real" calls below
+                           * bind to the ihu_x_ thunks - the plain import names would pull lld's
+                           * movw/movt IAT thunk, which the head unit's loader cannot apply */
+#endif
 
 #define ML_FAKE_BASE   0x7F000000u          /* fake handles: ML_FAKE_BASE | slot */
 #define ML_FAKE_MAX    16
@@ -132,12 +137,20 @@ int ml_shim_init(const char *relay_host, int relay_port)
         return g_tunnel ? 0 : -1;           /* second call: still up, or failed before */
     }
     ml_shim_tls_init();
+#ifndef ML_ARM
     ws2 = GetModuleHandleA("ws2_32.dll");
     if (ws2) {
         g_real_recvmsg = (ml_recvmsg_fn)(void *)GetProcAddress(ws2, "WSARecvMsg");
         g_real_sendmsg = (ml_sendmsg_fn)(void *)GetProcAddress(ws2, "WSASendMsg");
         g_real_wsaioctl = (ml_wsaioctl_fn)(void *)GetProcAddress(ws2, "WSAIoctl");
     }
+#else
+    (void)ws2;                                  /* the unit has no dynamic-import surface at all;
+                                                 * g_real_* stay NULL and the designed fallbacks
+                                                 * hold: every ENet socket here is a carrier fake
+                                                 * (WSAIoctl hands out ml_shim_WSARecvMsg), and the
+                                                 * TLS passthrough only needs send/recv. */
+#endif
 
     g_tunnel = mt_open(relay_host, relay_port, err, sizeof err);
     if (!g_tunnel) {

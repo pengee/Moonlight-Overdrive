@@ -12,6 +12,7 @@ __pycache__/
 /tools/bench/obj/
 /tools/bench/bench-cert.pem
 /tools/bench/bench-key.pem
+/tools/bench/server-pinned.pem
 /tools/bench/pairing-debug.txt
 /tools/relay/*.dll
 /tools/relay/*.exe

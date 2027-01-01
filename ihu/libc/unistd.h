@@ -1,2 +1,27 @@
 #pragma once
+#include <time.h>
+#include <sys/types.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#define _SC_PAGE_SIZE 30
+#define _SC_PAGESIZE 30                                 /* the one name lightning's jit_arm jit_flush asks sysconf for */
+long sysconf(int name);
+#define F_OK 0
+#define R_OK 4
+#define W_OK 2
 int isatty(int fd);
+int nanosleep(const struct timespec *req, struct timespec *rem);
+int access(const char *path, int mode);
+unsigned sleep(unsigned seconds);
+ssize_t read(int fd, void *buf, size_t n);
+ssize_t write(int fd, const void *buf, size_t n);
+int fileno(void *f);
+int ftruncate(int fd, long at);
+char *getcwd(char *buf, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
