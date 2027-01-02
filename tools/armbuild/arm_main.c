@@ -15,6 +15,15 @@
 extern int ml_shim_init(const char *relay_host, int relay_port);
 extern void ml_shim_shutdown(void);
 
+/* firewall.c (PoC-0 lineage, src/): the unit's own filter platform speaks - the third car run
+ * refused the connect LOCALLY with 10013 while MoonProbe proved on that very car that the
+ * engine takes an unsigned caller (its fwpm line returned 0). Open the pass at the relay's
+ * remote port before dialling: LAYER_CONNECT_V4 + TCP + remote-port PERMIT, clear-action-right
+ * and maximum weight - exactly the rule SensusAndroidAutoPlus ships; dynamic session, so
+ * nothing outlives the app. */
+int firewall_permit_tcp_out(int port);
+const char *firewall_last(void);
+
 #define STICK_FILE L"Moonshine-server.txt"
 #define RELAY_PORT 47991
 
@@ -178,6 +187,16 @@ int ihu_main(void)
             ihu_log(L"Moonshine: relay from stick, opening tunnel");
             ihu_log(L"  host %s, port %d", w, RELAY_PORT);
             ihu_log(L"  WSAStartup -> %d", WSAStartup(0x0202, wsadata));
+            if (!firewall_permit_tcp_out(RELAY_PORT))
+                ihu_log(L"  leave opened for tcp %d", RELAY_PORT);
+            else {
+                wchar_t e[100];
+                const char *s = firewall_last();
+                int j;
+                for (j = 0; j < 99 && s[j]; j++) e[j] = (wchar_t)(unsigned char)s[j];
+                e[j] = 0;
+                ihu_log(L"  leave refused: %s", e);
+            }
         }
         if (ip[0]) {
             DWORD t0 = GetTickCount();

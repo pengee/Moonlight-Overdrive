@@ -81,7 +81,8 @@ def m1():
     # wsce.h, re-armed inside winshim.c after its #undef block; ce-world gets it from imports_*.h).
     tc.imports("ws2", [os.path.join(ROOT, "ihu", "winsock.spec")])
 
-    ce = tc.cflags + ["-w"]
+    ce = tc.cflags + ["-I", os.path.join(ROOT, "ihu", "libc"), "-w"]   # ihu/libc: the nostdlib
+    # header set - firewall.c (from PoC-0, whose builds had it) needs snprintf
     mingw = ce + ["-DML_ARM", "-I", ARMBUILD, "-I", os.path.join(ARMBUILD, "shiminc"),
                   "-I", os.path.join(ROOT, "ihu", "libc"),
                   "-I", os.path.join(ROOT, "tools", "shim"),
@@ -92,6 +93,7 @@ def m1():
         ("ce", os.path.join(ROOT, "src", "libc.c")),
         ("ce", os.path.join(ROOT, "src", "plat.c")),
         ("ce", os.path.join(ROOT, "src", "pthread_win32.c")),
+        ("ce", os.path.join(ROOT, "src", "firewall.c")),   # the WFP leave (PoC-0 lineage, as AA+ ships)
         ("ce", os.path.join(ARMBUILD, "arm_main.c")),
         ("ce", os.path.join(ARMBUILD, "armglue.c")),
         ("mingw", os.path.join(ROOT, "tools", "mltunnel", "mltunnel.c")),
