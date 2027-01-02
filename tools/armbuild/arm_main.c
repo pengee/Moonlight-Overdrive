@@ -143,11 +143,18 @@ int ihu_main(void)
             w[i] = 0;
             ihu_log(L"Moonshine: relay from stick, opening tunnel");
             ihu_log(L"  host %s, port %d", w, RELAY_PORT);
-            WSAStartup(0x0202, wsadata);
+            ihu_log(L"  WSAStartup -> %d", WSAStartup(0x0202, wsadata));
         }
         if (ip[0]) {
+            DWORD t0 = GetTickCount();
             if (ml_shim_init(ip, RELAY_PORT) == 0) break;
-            if ((attempt & 3) == 0) ihu_log(L"Moonshine: carrier to relay failed, retrying");
+            if ((attempt & 3) == 0) {
+                /* err 10061 refused = it REACHED the PC and something rejected - a whole other
+                 * story; 10060 timeout = silence on the path; instant failure with a small err
+                 * = the winsock stack itself (init/socket), never on the wire */
+                ihu_log(L"Moonshine: carrier failed, err %d after %d ms - retrying",
+                        WSAGetLastError(), (int)(GetTickCount() - t0));
+            }
         } else if ((attempt & 7) == 0) {
             ihu_log(L"Moonshine: waiting for " STICK_FILE L" on a USB stick");
         }
