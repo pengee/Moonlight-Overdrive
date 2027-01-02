@@ -105,6 +105,39 @@ static int parse_ip(const char *text, char *ip, unsigned cap)
     return n > 0;
 }
 
+/* the unit's own network situation, read exactly the way probe.c read it on a live car: WEC7
+ * IP_ADAPTER_INFO offsets proven there - Next @0x00, Index @0x1A0, IpAddress.String @0x1B0,
+ * GatewayList.String @0x1D8 (iphlpapi via LoadLibraryW/GetProcAddressW - both on the unit,
+ * both already thunked by the house spec). The adapter line separates the two worlds a
+ * WSAEACCES (10013) cannot tell apart on its own: "no route / no Wi-Fi" versus
+ * "address and gateway present, so the local firewall itself refused the connect". */
+static void log_adapters(void)
+{
+    static unsigned char buf[16384];
+    unsigned long size = sizeof buf;
+    DWORD (*get_adapters)(void *, unsigned long *);
+    const unsigned char *a;
+    HANDLE i = LoadLibraryW(L"iphlpapi.dll");
+    int left = 24;
+    get_adapters = i ? (DWORD (*)(void *, unsigned long *))GetProcAddressW(i, L"GetAdaptersInfo") : 0;
+    if (!get_adapters || get_adapters(buf, &size)) {
+        ihu_log(L"  iphlpapi: no adapter list");
+        return;
+    }
+    for (a = buf; a && left--; a = *(const unsigned char *const *)(const void *)a) {
+        wchar_t w[64];
+        int n;
+        const char *own = (const char *)a + 0x1B0, *gate = (const char *)a + 0x1D8;
+        if (!own[0] && !gate[0]) continue;
+        for (n = 0; n < 63 && own[n]; n++) w[n] = (wchar_t)(unsigned char)own[n];
+        w[n] = 0;
+        ihu_log(L"  iface %d addr %s", (int)*(const unsigned long *)(const void *)(a + 0x1A0), w);
+        for (n = 0; n < 63 && gate[n]; n++) w[n] = (wchar_t)(unsigned char)gate[n];
+        w[n] = 0;
+        ihu_log(L"         gw  %s", w);
+    }
+}
+
 static int stick_ip(char *ip, unsigned cap)
 {
     WIN32_FIND_DATAW fd;
@@ -134,6 +167,7 @@ int ihu_main(void)
 
     init_base();
     ihu_log(L"Moonshine: starting (PoC-2' M1 - carrier bring-up)");
+    log_adapters();
     ip[0] = 0;
     for (;;) {
         if (!ip[0] && stick_ip(ip, sizeof ip)) {
@@ -150,10 +184,11 @@ int ihu_main(void)
             if (ml_shim_init(ip, RELAY_PORT) == 0) break;
             if ((attempt & 3) == 0) {
                 /* err 10061 refused = it REACHED the PC and something rejected - a whole other
-                 * story; 10060 timeout = silence on the path; instant failure with a small err
-                 * = the winsock stack itself (init/socket), never on the wire */
+                 * story; 10060 timeout = silence on the path; 10013 WSAEACCES = the unit's own
+                 * stack refused (route or firewall) - the iface lines below say which */
                 ihu_log(L"Moonshine: carrier failed, err %d after %d ms - retrying",
                         WSAGetLastError(), (int)(GetTickCount() - t0));
+                log_adapters();
             }
         } else if ((attempt & 7) == 0) {
             ihu_log(L"Moonshine: waiting for " STICK_FILE L" on a USB stick");
