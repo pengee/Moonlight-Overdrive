@@ -23,6 +23,8 @@ wchar_t g_base[260];          /* the package folder "\HDD3\Qt\0x...\\" - libc.c 
 volatile int game_halted;     /* plat.h's parking flag; plat_failed() sets it - the UI milestone
                                  will be the one to read it */
 
+static wchar_t g_logpath[320];
+
 static void init_base(void)
 {
     wchar_t dir[260], path[320];
@@ -37,8 +39,41 @@ static void init_base(void)
     wsprintfW(path, L"%sdata", g_base);
     CreateDirectoryW(path, 0);
     wsprintfW(path, L"%sdata\\moonshine.log", g_base);
+    for (i = 0; i < 319 && path[i]; i++) g_logpath[i] = path[i];
+    g_logpath[i] = 0;
     ihu_log_to_file(path);                      /* the log survives on the unit - read it back
                                                    from the package's data folder */
+}
+
+/* MoonProbe pattern: copy the log onto every stick as Moonshine-view.log, so reading the stick
+ * on a PC is the authoritative record of the run - a car visit is worth a trip sheet only if
+ * the run reports itself. Sharing mode asks for tolerance of the logger appending underneath. */
+static void log_to_sticks(void)
+{
+    static char buf[65536];
+    WIN32_FIND_DATAW fd;
+    HANDLE f, h;
+    DWORD got = 0;
+    f = CreateFileW(g_logpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                    OPEN_EXISTING, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) return;
+    ReadFile(f, buf, sizeof buf - 1, &got, 0);
+    CloseHandle(f);
+    if (!got) return;
+    h = FindFirstFileW(L"\\UH*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        wchar_t stick[340];
+        HANDLE o;
+        DWORD wrote = 0;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        wsprintfW(stick, L"\\%s\\Moonshine-view.log", fd.cFileName);
+        o = CreateFileW(stick, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, 0, 0);
+        if (o == INVALID_HANDLE_VALUE) continue;
+        WriteFile(o, buf, got, &wrote, 0);
+        CloseHandle(o);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 }
 
 /* read a whole (small) file; returns bytes copied (NUL-terminated), 0 on any failure */
@@ -117,11 +152,13 @@ int ihu_main(void)
             ihu_log(L"Moonshine: waiting for " STICK_FILE L" on a USB stick");
         }
         attempt++;
+        if ((attempt & 3) == 0) log_to_sticks();  /* ~12 s: even a failed run reports itself */
         Sleep(3000);
     }
     ihu_log(L"Moonshine: carrier UP - M1 hold (tunnel open IS the result)");
     for (;;) {
         Sleep(5000);
+        log_to_sticks();
         if (0) { ml_shim_shutdown(); break; }      /* keep the shutdown path referenced, unreachable */
     }
     return 0;

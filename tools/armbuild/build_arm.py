@@ -108,14 +108,16 @@ def m1():
     print("[arm] M1 EXE: %s (gate passed)" % exe)
 
 
-def package():
-    """the app folder as it sits on the unit (the PSXensus recipe): exe + icons + ManifestFile.ini"""
+def package(rebuild=True):
+    """the app folder as it sits on the unit (the PSXensus recipe): exe + icons + ManifestFile.ini.
+    rebuild must stay True: the first BB pack silently shipped yesterday's exe when this was
+    existence-only - the stick must never carry an image older than the sources."""
     import glob
     import shutil
     import manifest
     conf = manifest.read_conf(os.path.join(ROOT, "app.conf"))
     exe = os.path.join(OUT, "Moonshine.exe")
-    if not os.path.isfile(exe):
+    if rebuild or not os.path.isfile(exe):
         verify_exports()
         m1()
     pkg = os.path.join(OUT, "pkg")
